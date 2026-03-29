@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>WebTransport Arena</title>
+  <style>
+    body { font-family: sans-serif; max-width: 620px; margin: 30px auto; padding: 0 20px; }
+    canvas { border: 1px solid #ccc; display: block; margin-bottom: 8px; background: #1a1a2e; outline: none; }
+    #messages { height: 120px; overflow-y: auto; border: 1px solid #ccc; padding: 8px; margin-bottom: 8px; font-size: 13px; }
+    #messages p { margin: 2px 0; }
+    .me { color: #0066cc; } .other { color: #555; } .system { color: #c44; font-style: italic; }
+    form { display: flex; gap: 8px; }
+    input { flex: 1; padding: 6px; font-size: 14px; }
+    button { padding: 6px 14px; font-size: 14px; cursor: pointer; }
+    #status { margin-top: 6px; color: #666; font-size: 13px; }
+    #lobby { text-align: center; margin-top: 80px; }
+    #lobby h1 { font-size: 28px; margin-bottom: 8px; }
+    #lobby p { color: #666; margin-bottom: 20px; }
+    #lobby input { padding: 8px; font-size: 16px; width: 200px; margin-right: 8px; }
+    #lobby button { padding: 8px 20px; font-size: 16px; }
+    #game { display: none; }
+    #controls { color: #888; font-size: 12px; margin-bottom: 6px; }
+  </style>
+</head>
+<body>
+  <div id="lobby">
+    <h1>WebTransport Arena</h1>
+    <p>WASD to move, Space to shoot, Enter to chat</p>
+    <input id="roomInput" placeholder="Room name" value="default">
+    <button id="joinBtn">Join</button>
+  </div>
+  <div id="game">
+    <div id="controls">WASD/Arrows: move | Space: shoot | Click canvas to focus</div>
+    <canvas id="canvas" width="600" height="300" tabindex="0"></canvas>
+    <div id="messages"></div>
+    <form id="chatForm">
+      <input id="chatInput" type="text" placeholder="Type a message..." autocomplete="off">
+      <button type="submit">Send</button>
+    </form>
+    <div id="status">Connecting...</div>
+  </div>
+
+  <script>
+    const certHashHex = "__CERT_HASH__";
+    const TICK_MS = 50;
+    const PX_PER_TICK = 10;  // must match server SPEED
+    const SPEED_PX_S = 200;  // PX_PER_TICK * 20
+    const RADIUS = 8, BULLET_R = 3, CW = 600, CH = 300;
+    const INTERP_DELAY_MS = 100; // render others 2 ticks behind (jitter buffer)
+    const COLORS = ["#e6194b","#3cb44b","#4363d8","#f58231","#911eb4","#42d4f4","#f032e6","#bfef45","#fabed4","#469990","#dcbeff","#9A6324"];
+
+    // --- State ---
+    let myId = null, myAlive = true;
+    let myPos = { x: 300, y: 150 }, myFacing = { x: 1, y: 0 };
+    const keys = { w: false, a: false, s: false, d: false, space: false };
+    let inputMask = 0, inputSeq = 0, lastSnapSeq = 0, lastFrame = performance.now();
+    let dgWriter = null, shootFlash = 0, clientTickHandle = null;
+
+    // Rollback: buffer of sent inputs for replay on reconciliation
+    const inputBuffer = []; // [{seq, mask}]
+    const inputSendTimes = new Map(); // seq → time (for RTT)
+
+    // Interpolation buffer: recent snapshots for smooth rendering of others
+    const interpBuffer = []; // [{time, tick, players:[{id,x,y,fx,fy,alive,lastInputSeq}], projs:[{owner,x,y}]}]
+
+    // Connection quality metrics
+    let smoothRtt = 0, packetCount = 0, lostPackets = 0;
+
+    const canvas = document.getElementById("canvas"), ctx = canvas.getContext("2d");
+    const messagesDiv = document.getElementById("messages"), statusDiv = document.getElementById("status");
+
+    function colorForId(id) { return COLORS[id % COLORS.length]; }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+    function addMessage(text, cls) {
+      const p = document.createElement("p");
+      p.textContent = text; p.className = cls;
+      messagesDiv.appendChild(p); messagesDiv.scrollTop = messagesDiv.scrollHeight;
+    }
+    function hexToBytes(hex) {
+      const b = new Uint8Array(hex.length / 2);
+      for (let i = 0; i < hex.length; i += 2) b[i/2] = parseInt(hex.substr(i,2),16);
+      return b;
+    }
+
+    // --- Input ---
+    function handleKey(e, down) {
+      if (e.target.tagName === "INPUT") return;
+      const k = e.key.toLowerCase();
+      if (k === "w" || k === "arrowup") keys.w = down;
+      else if (k === "a" || k === "arrowleft") keys.a = down;
+      else if (k === "s" || k === "arrowdown") keys.s = down;
+      else if (k === "d" || k === "arrowright") keys.d = down;
+      else if (k === " ") { if (down && !keys.space) shootFlash = 6; keys.space = down; }
+      else return;
+      e.preventDefault();
+      inputMask = (keys.w?1:0)|(keys.a?2:0)|(keys.s?4:0)|(keys.d?8:0)|(keys.space?16:0);
+    }
+    document.addEventListener("keydown", e => handleKey(e, true));
+    document.addEventListener("keyup", e => handleKey(e, false));
+
+    // Tick-aligned input sender (20 Hz, matches server tick rate)
+    function startClientTick() {
+      clientTickHandle = setInterval(() => {
+        if (!dgWriter || myId === null) return;
+        inputSeq++;
+        const data = new Uint8Array(9);
+        const view = new DataView(data.buffer);
+        view.setUint32(0, inputSeq, true);
+        data[4] = inputMask;
+        view.setUint32(5, lastSnapSeq, true); // ack latest snapshot (for RTT + lag comp)
+        dgWriter.write(data).catch(() => {});
+        inputBuffer.push({ seq: inputSeq, mask: inputMask });
+        inputSendTimes.set(inputSeq, performance.now());
+        // Cap buffer size
+        while (inputBuffer.length > 200) inputBuffer.shift();
+        for (const [s] of inputSendTimes) { if (s < inputSeq - 200) inputSendTimes.delete(s); }
+      }, TICK_MS);
+    }
+
+    // --- Reconciliation (server-authoritative rollback) ---
+    function reconcile(serverX, serverY, confirmedSeq) {
+      // Drop all inputs the server has already processed
+      while (inputBuffer.length && inputBuffer[0].seq <= confirmedSeq) inputBuffer.shift();
+      // Replay unprocessed inputs from server's confirmed position
+      let x = serverX, y = serverY;
+      for (const inp of inputBuffer) {
+        let dx = 0, dy = 0;
+        if (inp.mask & 1) dy -= 1;
+        if (inp.mask & 2) dx -= 1;
+        if (inp.mask & 4) dy += 1;
+        if (inp.mask & 8) dx += 1;
+        if (dx || dy) {
+          const len = Math.sqrt(dx*dx + dy*dy);
+          x = clamp(x + dx/len * PX_PER_TICK, RADIUS, CW - RADIUS);
+          y = clamp(y + dy/len * PX_PER_TICK, RADIUS, CH - RADIUS);
+        }
+      }
+      myPos.x = x; myPos.y = y;
+    }
+
+    // --- Snapshot parser (binary) ---
+    function parseSnapshot(raw) {
+      const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      let off = 0;
+      const tick = view.getUint32(off, true); off += 4;
+      const playerCount = view.getUint16(off, true); off += 2;
+      const players = [];
+      for (let i = 0; i < playerCount; i++) {
+        const id = view.getUint16(off, true); off += 2;
+        const x = view.getFloat32(off, true); off += 4;
+        const y = view.getFloat32(off, true); off += 4;
+        const fx = view.getFloat32(off, true); off += 4;
+        const fy = view.getFloat32(off, true); off += 4;
+        const alive = view.getUint8(off) === 1; off += 1;
+        const lastInputSeq = view.getUint32(off, true); off += 4;
+        players.push({ id, x, y, fx, fy, alive, lastInputSeq });
+      }
+      const projCount = view.getUint16(off, true); off += 2;
+      const projs = [];
+      for (let i = 0; i < projCount; i++) {
+        const owner = view.getUint16(off, true); off += 2;
+        const x = view.getFloat32(off, true); off += 4;
+        const y = view.getFloat32(off, true); off += 4;
+        projs.push({ owner, x, y });
+      }
+      return { tick, players, projs };
+    }
+
+    function onSnapshot(raw) {
+      const snap = parseSnapshot(raw);
+      const now = performance.now();
+
+      // Track packet loss from tick sequence gaps
+      if (lastSnapSeq > 0 && snap.tick > lastSnapSeq + 1) {
+        lostPackets += snap.tick - lastSnapSeq - 1;
+      }
+      packetCount++;
+      lastSnapSeq = snap.tick;
+
+      // Reconcile self immediately (not delayed)
+      const selfData = snap.players.find(p => p.id === myId);
+      if (selfData) {
+        reconcile(selfData.x, selfData.y, selfData.lastInputSeq);
+        myAlive = selfData.alive;
+        // RTT from confirmed input sequence
+        const sendTime = inputSendTimes.get(selfData.lastInputSeq);
+        if (sendTime) smoothRtt = smoothRtt * 0.9 + (now - sendTime) * 0.1;
+      }
+
+      // Push to interpolation buffer (for delayed rendering of others + jitter absorption)
+      interpBuffer.push({ time: now, ...snap });
+      while (interpBuffer.length > 30) interpBuffer.shift();
+    }
+
+    // --- Interpolation (render others from buffered past state) ---
+    function getInterpState(now) {
+      const renderTime = now - INTERP_DELAY_MS;
+      // Find two snapshots bracketing renderTime
+      for (let i = interpBuffer.length - 2; i >= 0; i--) {
+        if (interpBuffer[i].time <= renderTime && interpBuffer[i+1].time > renderTime) {
+          const a = interpBuffer[i], b = interpBuffer[i+1];
+          const t = clamp((renderTime - a.time) / (b.time - a.time), 0, 1);
+          return { a, b, t };
+        }
+      }
+      // Fallback: latest snapshot
+      if (interpBuffer.length > 0) {
+        const latest = interpBuffer[interpBuffer.length - 1];
+        return { a: latest, b: latest, t: 1 };
+      }
+      return null;
+    }
+
+    // --- Rendering ---
+    function drawPlayer(id, x, y, fx, fy, alive) {
+      ctx.globalAlpha = alive ? 1.0 : 0.25;
+      ctx.beginPath(); ctx.arc(x, y, RADIUS, 0, Math.PI * 2);
+      ctx.fillStyle = colorForId(id); ctx.fill();
+      if (alive) {
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + fx*14, y + fy*14);
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.stroke();
+      }
+      ctx.fillStyle = alive ? "#fff" : "#888";
+      ctx.font = "bold 10px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText(""+id, x, y - 12);
+      ctx.globalAlpha = 1.0;
+    }
+
+    function drawHUD() {
+      const loss = packetCount > 0 ? (lostPackets / (packetCount + lostPackets) * 100) : 0;
+      ctx.fillStyle = "rgba(0,0,0,0.6)";
+      ctx.fillRect(CW - 130, 2, 128, 52);
+      ctx.fillStyle = "#0f0"; ctx.font = "11px monospace"; ctx.textAlign = "right";
+      ctx.fillText(`RTT: ${Math.round(smoothRtt)}ms`, CW - 8, 16);
+      ctx.fillText(`Loss: ${loss.toFixed(1)}%`, CW - 8, 30);
+      ctx.fillText(`Buffer: ${interpBuffer.length}`, CW - 8, 44);
+    }
+
+    function render() {
+      const now = performance.now();
+      const dt = (now - lastFrame) / 1000;
+      lastFrame = now;
+      ctx.clearRect(0, 0, CW, CH);
+
+      // Self: client-side prediction (continuous for smooth feel)
+      if (myId !== null && myAlive) {
+        let dx = 0, dy = 0;
+        if (keys.w) dy -= 1; if (keys.a) dx -= 1;
+        if (keys.s) dy += 1; if (keys.d) dx += 1;
+        if (dx || dy) {
+          const len = Math.sqrt(dx*dx + dy*dy);
+          dx /= len; dy /= len;
+          myFacing.x = dx; myFacing.y = dy;
+          myPos.x = clamp(myPos.x + dx * SPEED_PX_S * dt, RADIUS, CW - RADIUS);
+          myPos.y = clamp(myPos.y + dy * SPEED_PX_S * dt, RADIUS, CH - RADIUS);
+        }
+      }
+
+      // Others: interpolated from buffer (delayed by INTERP_DELAY_MS for jitter absorption)
+      const interp = getInterpState(now);
+      if (interp) {
+        const { a, b, t } = interp;
+        const bMap = new Map(b.players.map(p => [p.id, p]));
+        for (const pa of a.players) {
+          if (pa.id === myId) continue;
+          const pb = bMap.get(pa.id);
+          if (!pb) continue;
+          drawPlayer(pa.id, lerp(pa.x,pb.x,t), lerp(pa.y,pb.y,t), pb.fx, pb.fy, pb.alive);
+        }
+        // Draw players only in b (newly visible)
+        for (const pb of b.players) {
+          if (pb.id === myId) continue;
+          if (a.players.some(p => p.id === pb.id)) continue;
+          drawPlayer(pb.id, pb.x, pb.y, pb.fx, pb.fy, pb.alive);
+        }
+        // Projectiles from later snapshot (no interp needed — they move fast)
+        for (const proj of b.projs) {
+          ctx.beginPath(); ctx.arc(proj.x, proj.y, BULLET_R, 0, Math.PI * 2);
+          ctx.fillStyle = colorForId(proj.owner); ctx.fill();
+        }
+      }
+
+      // Draw self on top
+      if (myId !== null) {
+        drawPlayer(myId, myPos.x, myPos.y, myFacing.x, myFacing.y, myAlive);
+        if (shootFlash > 0) {
+          ctx.beginPath();
+          ctx.arc(myPos.x + myFacing.x*14, myPos.y + myFacing.y*14, 5, 0, Math.PI*2);
+          ctx.fillStyle = `rgba(255,255,100,${shootFlash/6})`; ctx.fill();
+          shootFlash--;
+        }
+      }
+
+      drawHUD();
+      requestAnimationFrame(render);
+    }
+    requestAnimationFrame(render);
+
+    // --- Network ---
+    async function readDatagrams(transport) {
+      const reader = transport.datagrams.readable.getReader();
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          onSnapshot(value);
+        }
+      } catch (e) { /* closed */ }
+    }
+
+    async function main(roomName) {
+      try {
+        const transport = new WebTransport("https://localhost:4433/", {
+          serverCertificateHashes: [{ algorithm: "sha-256", value: hexToBytes(certHashHex).buffer }]
+        });
+        await transport.ready;
+        statusDiv.textContent = "Connected";
+
+        readDatagrams(transport);
+        dgWriter = transport.datagrams.writable.getWriter();
+        startClientTick();
+
+        const stream = await transport.createBidirectionalStream();
+        const writer = stream.writable.getWriter();
+        const reader = stream.readable.getReader();
+        await writer.write(new TextEncoder().encode("!room:" + roomName + "\n"));
+
+        document.getElementById("chatForm").addEventListener("submit", async (e) => {
+          e.preventDefault();
+          const input = document.getElementById("chatInput");
+          const msg = input.value.trim();
+          if (!msg) return;
+          addMessage("You: " + msg, "me");
+          await writer.write(new TextEncoder().encode(msg + "\n"));
+          input.value = ""; canvas.focus();
+        });
+
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n"); buffer = lines.pop();
+          for (const line of lines) {
+            if (line.startsWith("!id:")) {
+              myId = parseInt(line.slice(4), 10);
+              statusDiv.textContent = "Room: " + roomName + " | ID: " + myId;
+            } else if (line.startsWith("*")) { addMessage(line, "system"); }
+            else if (line) { addMessage(line, "other"); }
+          }
+        }
+        statusDiv.textContent = "Disconnected";
+      } catch (e) { statusDiv.textContent = "Error: " + e.message; }
+      finally { if (clientTickHandle) clearInterval(clientTickHandle); }
+    }
+
+    // --- Lobby ---
+    document.getElementById("joinBtn").addEventListener("click", () => {
+      const room = document.getElementById("roomInput").value.trim() || "default";
+      document.getElementById("lobby").style.display = "none";
+      document.getElementById("game").style.display = "block";
+      canvas.focus(); main(room);
+    });
+    document.getElementById("roomInput").addEventListener("keydown", e => {
+      if (e.key === "Enter") document.getElementById("joinBtn").click();
+    });
+  </script>
+</body>
+</html>
