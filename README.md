@@ -2,6 +2,8 @@
 
 Multiplayer top-down shooter over WebTransport (HTTP/3 + QUIC) in Rust. Implements professional game networking patterns in ~1000 lines.
 
+![WebTransport Arena gameplay](screenshot.png)
+
 ## Run
 
 ```bash
