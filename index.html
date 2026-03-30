@@ -311,9 +311,14 @@
 
     async function main(roomName) {
       try {
-        const transport = new WebTransport("https://localhost:4433/", {
-          serverCertificateHashes: [{ algorithm: "sha-256", value: hexToBytes(certHashHex).buffer }]
-        });
+        const wtHost = location.hostname;
+        const wtPort = 4433;
+        const wtUrl = `https://${wtHost}:${wtPort}/`;
+        const wtOpts = {};
+        if (certHashHex) {
+          wtOpts.serverCertificateHashes = [{ algorithm: "sha-256", value: hexToBytes(certHashHex).buffer }];
+        }
+        const transport = new WebTransport(wtUrl, wtOpts);
         await transport.ready;
         statusDiv.textContent = "Connected";
 
