@@ -429,12 +429,6 @@ async fn handle_client(
                                 client.rewind_ticks = current_tick.saturating_sub(last_snap).min(HISTORY_LEN as u32);
                             }
                         }
-                    } else if dgram.len() >= 1 {
-                        // Fallback: 1-byte input (legacy)
-                        let mut world = room_r.world.lock().unwrap();
-                        if let Some(p) = world.players.get_mut(&id) {
-                            p.input = dgram[0];
-                        }
                     }
                 }
                 Err(_) => break,

@@ -11,5 +11,3 @@ hex = "0.4"
 sha2 = "0.10"
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rustls = "0.23"
-rustls-pki-types = "1"
-tempfile = "3"

@@ -79,7 +79,7 @@ Self-signed certificates are generated automatically for local development. For 
 1. Obtain TLS certificates (e.g., Let's Encrypt)
 2. Ensure UDP port is open (QUIC requires UDP, many cloud providers block it by default)
 3. Remove `serverCertificateHashes` from the client — real certs don't need hash pinning
-4. Consider AWS Lightsail, DigitalOcean, or Fly.io (all support UDP)
+4. Consider AWS Lightsail, DigitalOcean, or GCE (ensure UDP port 4433 is open in the firewall)
 
 ## Future Optimizations
 
