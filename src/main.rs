@@ -10,6 +10,24 @@ use wtransport::{Endpoint, Identity, ServerConfig};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+fn base64_encode(data: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b = match chunk.len() {
+            3 => [chunk[0], chunk[1], chunk[2]],
+            2 => [chunk[0], chunk[1], 0],
+            _ => [chunk[0], 0, 0],
+        };
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        out.push(CHARS[(n >> 18 & 63) as usize] as char);
+        out.push(CHARS[(n >> 12 & 63) as usize] as char);
+        if chunk.len() > 1 { out.push(CHARS[(n >> 6 & 63) as usize] as char); } else { out.push('='); }
+        if chunk.len() > 2 { out.push(CHARS[(n & 63) as usize] as char); } else { out.push('='); }
+    }
+    out
+}
+
 const TICK_MS: u64 = 50;
 const SPEED: f32 = 10.0;
 const BULLET_SPEED: f32 = 15.0;
@@ -248,7 +266,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let wt_port: u16 = std::env::var("WT_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(4433);
     let http_port: u16 = std::env::var("HTTP_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(8080);
 
-    let identity = Identity::self_signed(["localhost", "127.0.0.1", "::1"])?;
+    let host = std::env::var("WT_HOST").unwrap_or_else(|_| "localhost".to_string());
+    let identity = Identity::self_signed([&host, "localhost", "127.0.0.1", "::1"])?;
     let cert_hash = hex::encode(Sha256::digest(identity.certificate_chain().as_slice()[0].der()));
 
     let rooms: Rooms = Arc::new(RwLock::new(HashMap::new()));
@@ -263,13 +282,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // Save cert/key to temp files for HTTPS server
+    let cert_pem = {
+        let mut pem = String::new();
+        for cert in identity.certificate_chain().as_slice() {
+            use std::fmt::Write;
+            let der = cert.der();
+            let b64 = base64_encode(der);
+            writeln!(pem, "-----BEGIN CERTIFICATE-----").unwrap();
+            for chunk in b64.as_bytes().chunks(76) {
+                pem.push_str(std::str::from_utf8(chunk).unwrap());
+                pem.push('\n');
+            }
+            writeln!(pem, "-----END CERTIFICATE-----").unwrap();
+        }
+        pem
+    };
+    let key_pem = {
+        let der = identity.private_key().secret_der();
+        let b64 = base64_encode(der);
+        let mut pem = String::from("-----BEGIN PRIVATE KEY-----\n");
+        for chunk in b64.as_bytes().chunks(76) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str("-----END PRIVATE KEY-----\n");
+        pem
+    };
+
+    let cert_file = std::env::temp_dir().join("wt-cert.pem");
+    let key_file = std::env::temp_dir().join("wt-key.pem");
+    std::fs::write(&cert_file, &cert_pem)?;
+    std::fs::write(&key_file, &key_pem)?;
+
     let html = include_str!("../index.html").replace("__CERT_HASH__", &cert_hash);
     let app = Router::new().route("/", get(move || async move { Html(html) }));
+
+    let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_file, &key_file).await?;
+    let https_addr: std::net::SocketAddr = format!("0.0.0.0:{http_port}").parse()?;
     tokio::spawn(async move {
-        let addr = format!("0.0.0.0:{http_port}");
-        let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
-        println!("Open http://localhost:{http_port}");
-        axum::serve(listener, app).await.unwrap();
+        println!("Open https://localhost:{http_port}");
+        axum_server::bind_rustls(https_addr, tls_config)
+            .serve(app.into_make_service())
+            .await.unwrap();
     });
 
     let config = ServerConfig::builder()
