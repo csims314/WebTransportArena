@@ -42,7 +42,7 @@ gcloud compute ssh ${VM} --zone=${ZONE} --project=${PROJECT} --command="
   sudo cp /tmp/webtransport-chat ${REMOTE_BIN}
   sudo chmod +x ${REMOTE_BIN}
   cd /home/ubuntu/WebTransportArena
-  WT_PORT=443 nohup ./target/release/webtransport-chat > /tmp/wt-server.log 2>&1 &
+  sudo WT_PORT=443 nohup ./target/release/webtransport-chat > /tmp/wt-server.log 2>&1 &
   echo \$! > /tmp/wt-server.pid
   sleep 3
   cat /tmp/wt-server.log
