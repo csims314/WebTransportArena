@@ -1,89 +1,93 @@
-# WebTransport Arena
+# Agar.io Clone
 
-Multiplayer top-down shooter over WebTransport (HTTP/3 + QUIC) in Rust. Implements professional game networking patterns in ~1000 lines.
+A faithful multiplayer recreation of [agar.io](https://agar.io) built on WebTransport (HTTP/3 + QUIC). Rust server, vanilla JS client, no frameworks.
 
-![WebTransport Arena gameplay](screenshot.png)
+![Agar.io gameplay](screenshot.png)
 
-## Run
+## Play
 
+**Live:** https://34.10.23.32:8080 (accept the self-signed cert warning)
+
+**Local:**
 ```bash
 cargo run
+# open https://localhost:8080
 ```
-
-Open http://localhost:8080 in Chrome/Edge. Enter a room name and click Join.
 
 ## Controls
 
-- **WASD / Arrow Keys** — Move
-- **Space** — Shoot (fires in movement direction)
-- **Enter** — Focus chat input
+- **Mouse** — Move toward cursor
+- **Space** — Split
+- **W** — Eject mass
+- **Touch** — Supported on mobile (on-screen buttons for split/eject)
 
-## Networking Architecture
+## Features
 
-```
-Browser (vanilla JS)              Rust Server (authoritative)
-────────────────────              ─────────────────────────────
-Input bitmask (1B) ──datagram──→  Store input + sequence number
-  + sequence number (4B)          Estimate client RTT from ack
-  + snapshot ack (4B)
-                                  20 Hz tick loop per room:
-                                    apply inputs (normalized movement)
-                                    spawn projectiles (edge-detect shoot)
-                                    lag compensation (rewind hit detection)
-                                    move projectiles + collision detection
-                                    push position history
-                                    build per-client snapshot (visibility filter)
-                                    send via watch channel (latest-only)
+- Eat pellets and smaller players to grow
+- Split into multiple cells to chase or escape
+- Eject mass to feed viruses or bait opponents
+- Viruses explode large players into fragments
+- Mass decays over time — stay active or shrink
+- 20 AI bots per room fill empty servers
+- Leaderboard, kill feed, minimap, score display
+- Server performance HUD (tick load, memory, player count)
+- Reconnection with grace period
+- Mobile touch support (iOS Safari 26.4+, Chrome Android)
 
-Parse binary snapshot ←─datagram─ Per-client filtered snapshot
-  → reconcile self (rollback)
-  → buffer for interpolation
-  → track RTT + packet loss
-```
-
-## Networking Features
-
-| Feature | Description |
-|---------|-------------|
-| **Server-authoritative game loop** | Server owns all state; clients send inputs, not positions |
-| **Client-side prediction** | Local movement applied immediately for zero-latency feel |
-| **Server reconciliation (rollback)** | On snapshot, replay unconfirmed inputs from server state |
-| **Entity interpolation buffer** | Others rendered 100ms behind with lerp between snapshots |
-| **Jitter buffer** | Interpolation buffer absorbs network timing variance |
-| **Lag compensation** | New projectiles checked against historical positions (rewound by client RTT) |
-| **Interest management** | Per-client snapshots filtered by visibility radius |
-| **Connection quality HUD** | RTT, packet loss %, buffer depth displayed in-game |
-| **Binary protocol** | Compact LE binary snapshots (23B/player, 10B/projectile) |
-| **Snapshot prioritization** | Watch channels ensure clients always get the latest state |
-| **Rooms** | Independent game instances with separate state and simulation |
-
-## Binary Snapshot Format
+## Architecture
 
 ```
-Header:    [u32 tick]
-Players:   [u16 count] [per: u16 id, f32 x, f32 y, f32 fx, f32 fy, u8 flags, u32 last_input_seq] = 23B each
-Projectiles: [u16 count] [per: u16 owner, f32 x, f32 y] = 10B each
+Browser (vanilla JS, Canvas 2D)       Rust Server (authoritative, 20 Hz)
+──────────────────────────────        ─────────────────────────────────────
+Mouse direction + actions  ─datagram→  Apply inputs, move cells
+  [i8 dir_x, i8 dir_y, u8 actions]    Eat logic (pellets, players, ejected)
+  + seq number + snapshot ack          Split/merge/eject physics
+                                       Virus interaction (pop + feed)
+                                       Bot AI (flee/chase/seek/wander)
+                                       Mass decay
+                                       Build per-client viewport snapshot
+
+Parse binary snapshot     ←─datagram─  Tagged entity format:
+  → reconcile own cells (rollback)       cells, ejected, viruses,
+  → interpolate other players            leaderboard, self-state,
+  → render at 60fps                      server stats
+
+Pellet map (local)        ←──stream──  Delta-encoded pellet spawn/eat
+Kill feed, names, events  ←──stream──  Reliable delivery via bidi stream
 ```
+
+## Tech Stack
+
+| Component | Technology |
+|-----------|------------|
+| Server | Rust, tokio, wtransport 0.6 |
+| HTTPS | axum + axum-server (TLS) |
+| Transport | WebTransport over QUIC (datagrams + bidi streams) |
+| Client | Vanilla JS, Canvas 2D, inline in single HTML file |
+| Cert | Self-signed ECDSA, SHA-256 hash pinned via `serverCertificateHashes` |
+| Deployment | Docker cross-compile (linux/amd64), GCE e2-micro |
+
+## Browser Support
+
+| Browser | Status |
+|---------|--------|
+| Chrome / Edge (desktop) | Supported |
+| Chrome (Android 108+) | Supported |
+| Safari 26.4+ (macOS / iOS / iPadOS) | Supported |
+| Firefox | WebTransport works, but `serverCertificateHashes` unsupported (needs real certs) |
 
 ## Configuration
 
 | Env var | Default | Description |
 |---------|---------|-------------|
-| `WT_PORT` | 4433 | WebTransport (QUIC) port |
-| `HTTP_PORT` | 8080 | HTTP server port |
+| `WT_PORT` | `4433` | WebTransport (QUIC/UDP) port. Production uses 443. |
+| `HTTP_PORT` | `8080` | HTTPS server port |
+| `WT_HOST` | `localhost` | Hostname for self-signed cert SAN |
 
 ## Deployment
 
-Self-signed certificates are generated automatically for local development. For production:
+```bash
+./deploy.sh    # builds via Docker, uploads binary, restarts server (~2.5 min)
+```
 
-1. Obtain TLS certificates (e.g., Let's Encrypt)
-2. Ensure UDP port is open (QUIC requires UDP, many cloud providers block it by default)
-3. Remove `serverCertificateHashes` from the client — real certs don't need hash pinning
-4. Consider AWS Lightsail, DigitalOcean, or GCE (ensure UDP port 4433 is open in the firewall)
-
-## Future Optimizations
-
-- **Delta compression** — Only send changed entities since last acknowledged snapshot
-- **Adaptive tick rate** — Lower tick rate for idle rooms to save CPU
-- **Unidirectional streams** — Separate game events from chat to avoid head-of-line blocking
-- **Predictive projectiles** — Client-side projectile spawning for instant visual feedback
+See `CLAUDE.md` for full deployment docs.
