@@ -1,6 +1,6 @@
 # WebTransport Arena
 
-Multiplayer top-down shooter over WebTransport (HTTP/3 + QUIC). Rust server, vanilla JS client.
+Agar.io clone over WebTransport (HTTP/3 + QUIC). Rust server, vanilla JS client.
 
 ## Build & Run
 
@@ -8,7 +8,14 @@ Multiplayer top-down shooter over WebTransport (HTTP/3 + QUIC). Rust server, van
 cargo run                    # starts server on :4433 (WebTransport) and :8080 (HTTPS)
 ```
 
-Open https://localhost:8080 in Chrome/Edge (accept the self-signed cert warning). Firefox does not support `serverCertificateHashes`.
+Open https://localhost:8080 and accept the self-signed cert warning.
+
+**Browser support:**
+- Chrome/Edge (desktop + Android): full support
+- Safari 26.4+ (macOS/iOS/iPadOS): supported (added March 2026)
+- Firefox: WebTransport works but `serverCertificateHashes` is unsupported (can't use self-signed certs)
+
+**Note:** WebTransport port is injected into the client HTML dynamically — local dev uses 4433, production uses 443 (set via `WT_PORT` env var).
 
 ### Environment Variables
 

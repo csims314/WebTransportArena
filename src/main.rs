@@ -73,7 +73,7 @@ const ENTITY_EJECTED: u8 = 4;      // 13 bytes: [f32 x, f32 y, f32 radius, u8 co
 const ENTITY_VIRUS: u8 = 5;        // 8 bytes: [f32 x, f32 y]
 const ENTITY_LEADERBOARD: u8 = 6;  // 6 bytes: [u16 id, f32 mass]
 const ENTITY_SELF_STATE: u8 = 7;   // 8 bytes: [u16 id, u32 last_input_seq, u16 cell_count]
-const ENTITY_SERVER_STATS: u8 = 8; // 8 bytes: [u32 tick_us, u16 player_count, u8 budget_pct, u8 mem_mb]
+const ENTITY_SERVER_STATS: u8 = 8; // 12 bytes: [u32 tick_us, u16 player_count, u16 budget_bps, u32 mem_kb]
 
 const CLIENT_TIMEOUT_TICKS: u32 = 200;
 const RECONNECT_GRACE_TICKS: u32 = 600;
@@ -106,12 +106,12 @@ const GRID_SIZE: f32 = 200.0;
 
 // --- Data structures ---
 
-fn process_rss_mb() -> u8 {
+fn process_rss_kb() -> u32 {
     #[cfg(target_os = "linux")]
     {
         std::fs::read_to_string("/proc/self/statm").ok()
             .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
-            .map(|pages| (pages * 4096 / (1024 * 1024)) as u8) // pages -> MB
+            .map(|pages| (pages * 4096 / 1024) as u32) // pages -> KB
             .unwrap_or(0)
     }
     #[cfg(not(target_os = "linux"))]
@@ -1154,16 +1154,16 @@ fn tick_room(room: &Room) {
         snap.extend_from_slice(&input_seq.to_le_bytes());
         snap.extend_from_slice(&cell_count.to_le_bytes());
 
-        // Server stats: type 8, 8 bytes
+        // Server stats: type 8, 12 bytes
         let tick_us = room.last_tick_us.load(Ordering::Relaxed);
-        let budget_pct = ((tick_us as u64 * 100) / 50000).min(255) as u8;
+        let budget_bps = ((tick_us as u64 * 10000) / 50000).min(65535) as u16; // basis points (0.01%)
         snap.push(ENTITY_SERVER_STATS);
         snap.extend_from_slice(&1u16.to_le_bytes());
-        snap.push(8);
+        snap.push(12);
         snap.extend_from_slice(&tick_us.to_le_bytes());
         snap.extend_from_slice(&(players.len() as u16).to_le_bytes());
-        snap.push(budget_pct);
-        snap.push(process_rss_mb());
+        snap.extend_from_slice(&budget_bps.to_le_bytes());
+        snap.extend_from_slice(&process_rss_kb().to_le_bytes());
 
         snap.push(ENTITY_END);
         let _ = handle.snap_tx.send(snap);

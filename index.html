@@ -124,7 +124,7 @@
     let leaderboard = []; // [{id, mass}]
 
     // Server stats
-    let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memMb: 0};
+    let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0};
 
     // Kill feed
     const killFeed = []; // [{text, color, time}]
@@ -358,9 +358,9 @@
         } else if (etype === E_STATS) {
           const tickUs = view.getUint32(off, true); off += 4;
           const playerCount = view.getUint16(off, true); off += 2;
-          const budgetPct = view.getUint8(off); off += 1;
-          const memMb = view.getUint8(off); off += 1;
-          serverStats = {tickUs, players: playerCount, budgetPct, memMb};
+          const budgetBps = view.getUint16(off, true); off += 2; // basis points (0.01%)
+          const memKb = view.getUint32(off, true); off += 4;
+          serverStats = {tickUs, players: playerCount, budgetPct: budgetBps / 100, memKb};
         } else {
           off += count * perEntity; // skip unknown
         }
@@ -732,9 +732,10 @@
       // Server stats
       const bp = serverStats.budgetPct;
       ctx.fillStyle = bp > 80 ? "#f44" : bp > 50 ? "#ff0" : "#0f0";
-      ctx.fillText(`Srv: ${bp}% load`, x + 8, y + 60);
+      ctx.fillText(`Srv: ${bp.toFixed(1)}% ${serverStats.tickUs}us`, x + 8, y + 60);
       ctx.fillStyle = "#0f0";
-      ctx.fillText(`${serverStats.players}p | ${serverStats.memMb}MB`, x + 8, y + 74);
+      const memStr = serverStats.memKb > 1024 ? `${(serverStats.memKb / 1024).toFixed(1)}MB` : `${serverStats.memKb}KB`;
+      ctx.fillText(`${serverStats.players}p | ${memStr}`, x + 8, y + 74);
     }
 
     function drawScore() {
