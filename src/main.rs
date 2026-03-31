@@ -1181,7 +1181,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let host = std::env::var("WT_HOST").unwrap_or_else(|_| "localhost".to_string());
     let identity = Identity::self_signed([&host, "localhost", "127.0.0.1", "::1"])?;
-    let cert_hash = hex::encode(Sha256::digest(identity.certificate_chain().as_slice()[0].der()));
+    let der_bytes = identity.certificate_chain().as_slice()[0].der();
+    let cert_hash = hex::encode(Sha256::digest(der_bytes));
+    println!("Cert DER length: {} bytes", der_bytes.len());
+    println!("Cert SHA-256: {cert_hash}");
 
     let rooms: Rooms = Arc::new(RwLock::new(HashMap::new()));
     let sessions: Sessions = Arc::new(RwLock::new(HashMap::new()));
@@ -1239,7 +1242,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(&cert_file, &cert_pem)?;
     std::fs::write(&key_file, &key_pem)?;
 
-    let html = include_str!("../index.html").replace("__CERT_HASH__", &cert_hash);
+    let html = include_str!("../index.html")
+        .replace("__CERT_HASH__", &cert_hash)
+        .replace("__WT_PORT__", &wt_port.to_string());
     let app = Router::new().route("/", get(move || async move { Html(html) }));
 
     let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_file, &key_file).await?;

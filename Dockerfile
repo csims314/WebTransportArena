@@ -8,8 +8,8 @@ RUN cargo build --release
 FROM debian:bookworm-slim
 COPY --from=builder /app/target/release/webtransport-chat /usr/local/bin/
 WORKDIR /app
-ENV WT_PORT=4433
+ENV WT_PORT=443
 ENV HTTP_PORT=8080
 EXPOSE 8080/tcp
-EXPOSE 4433/udp
+EXPOSE 443/udp
 CMD ["webtransport-chat"]

@@ -43,10 +43,18 @@
       margin-top: 20px;
     }
     #death button:hover { background: #45a049; }
+    #status {
+      position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%);
+      color: #fff; font-size: 14px; background: rgba(0,0,0,0.6);
+      padding: 6px 16px; border-radius: 4px; z-index: 20;
+      display: none; text-align: center;
+    }
+    #status.error { color: #f66; }
   </style>
 </head>
 <body>
   <canvas id="canvas"></canvas>
+  <div id="status"></div>
 
   <div id="lobby">
     <h1>Agar.io</h1>
@@ -66,6 +74,7 @@
 
   <script>
     const certHashHex = "__CERT_HASH__";
+    const WT_PORT = __WT_PORT__;
     const TICK_MS = 50;
     const MAP_W = 5000, MAP_H = 5000;
     const RADIUS_FACTOR = 5.0;
@@ -364,6 +373,7 @@
       const now = performance.now();
 
       if (snap.tick <= lastProcessedTick) return;
+      hideStatus(); // receiving data — connection is working
       // Track packet loss from tick gaps
       if (lastProcessedTick > 0 && snap.tick > lastProcessedTick + 1) {
         lostPackets += snap.tick - lastProcessedTick - 1;
@@ -887,6 +897,15 @@
       document.getElementById("death").style.display = "flex";
     }
 
+    // --- Status display ---
+    const statusEl = document.getElementById("status");
+    function showStatus(msg, isError) {
+      statusEl.textContent = msg;
+      statusEl.className = isError ? "error" : "";
+      statusEl.style.display = "block";
+    }
+    function hideStatus() { statusEl.style.display = "none"; }
+
     // --- Network ---
     async function readDatagrams(transport) {
       const reader = transport.datagrams.readable.getReader();
@@ -903,16 +922,29 @@
     let activeTransport = null;
 
     async function connect(roomName) {
-      const wtHost = location.hostname;
-      const wtPort = 4433;
-      const wtUrl = `https://${wtHost}:${wtPort}/`;
-      const wtOpts = {};
-      if (certHashHex) {
-        wtOpts.serverCertificateHashes = [{algorithm: "sha-256", value: hexToBytes(certHashHex).buffer}];
+      if (typeof WebTransport === "undefined") {
+        showStatus("WebTransport not supported in this browser", true);
+        throw new Error("WebTransport not supported");
       }
+      showStatus("Connecting...");
+      const wtHost = location.hostname;
+      const wtPort = WT_PORT;
+      const wtUrl = `https://${wtHost}:${wtPort}/`;
+      const hashBytes = hexToBytes(certHashHex);
+      console.log("WT connecting to:", wtUrl);
+      console.log("Cert hash hex:", certHashHex, "bytes:", hashBytes.length);
+      const wtOpts = {
+        serverCertificateHashes: [{algorithm: "sha-256", value: hashBytes.buffer}]
+      };
       const transport = new WebTransport(wtUrl, wtOpts);
+      transport.closed.then(info => {
+        console.log("Transport closed:", JSON.stringify(info));
+      }).catch(err => {
+        console.error("Transport closed with error:", err);
+      });
       await transport.ready;
       activeTransport = transport;
+      showStatus("Connected");
 
       readDatagrams(transport);
       dgWriter = transport.datagrams.writable.getWriter();
@@ -982,15 +1014,25 @@
         try {
           await connect(roomName);
         } catch (e) {
+          const msg = e.message || String(e);
           console.error("Connection error:", e);
+          if (msg.includes("not supported")) {
+            showStatus("WebTransport not supported — use Chrome or Edge on desktop/Android", true);
+            return; // don't retry
+          }
+          showStatus(`Connection failed: ${msg}`, true);
         } finally {
           if (clientTickHandle) { clearInterval(clientTickHandle); clientTickHandle = null; }
           dgWriter = null; streamWriter = null;
         }
         retries++;
-        const delay = Math.min(1000 * retries, 5000);
-        await new Promise(r => setTimeout(r, delay));
+        if (retries < MAX_RETRIES) {
+          const delay = Math.min(1000 * retries, 5000);
+          showStatus(`Reconnecting in ${Math.round(delay/1000)}s... (${retries}/${MAX_RETRIES})`, false);
+          await new Promise(r => setTimeout(r, delay));
+        }
       }
+      showStatus("Disconnected — could not reach server", true);
     }
 
     // --- Lobby ---

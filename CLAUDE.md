@@ -311,7 +311,7 @@ gcloud compute ssh webtransport-arena --zone=us-central1-a --command="tail -f /t
 
 **Firewall rules required:**
 - TCP 8080 (HTTPS game page)
-- UDP 4433 (QUIC/WebTransport)
+- UDP 443 (QUIC/WebTransport — uses port 443 so mobile carriers don't block it)
 
 Check/update via:
 ```bash
@@ -333,7 +333,7 @@ gcloud compute firewall-rules list --filter="network=default"
 
 ## Gotchas
 
-- **Client hardcodes WebTransport port to 4433** — changing `WT_PORT` on the server without updating `index.html:315` will break the connection
+- **Client hardcodes WebTransport port to 443** — changing `WT_PORT` on the server without updating the client `wtPort` constant will break the connection
 - **HTTPS cert is self-signed** — browsers will show a security warning; the client uses `serverCertificateHashes` to pin the cert hash
 - **Shoot is edge-triggered** — `prev_input` tracking in `tick_room()` means holding Space fires once, not continuously
 - **Player IDs are `u64` internally but truncated to `u16` in snapshots** — limits to 65535 unique IDs per snapshot
