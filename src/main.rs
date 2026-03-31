@@ -1,8 +1,7 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use serde::{Deserialize, Serialize};
 
 use axum::{response::Html, routing::get, Router};
 use sha2::{Digest, Sha256};
@@ -29,44 +28,262 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-const TICK_MS: u64 = 50;
-const SPEED: f32 = 10.0;
-const BULLET_SPEED: f32 = 15.0;
-const BULLET_TTL: u8 = 30;
-const BULLET_RADIUS: f32 = 3.0;
-const PLAYER_RADIUS: f32 = 8.0;
-const W: f32 = 600.0;
-const H: f32 = 300.0;
-const RESPAWN_TICKS: u8 = 40;
-const HISTORY_LEN: usize = 20; // 1 second of history for lag compensation
-const VISIBILITY_RADIUS: f32 = 1000.0; // covers full map; reduce for larger maps
-const CLIENT_TIMEOUT_TICKS: u32 = 200; // 10 seconds of no datagrams → disconnect
-const RECONNECT_GRACE_TICKS: u32 = 600; // 30 seconds to reconnect before player is removed
+// --- Constants ---
 
-// Entity type tags for extensible snapshot format
+const TICK_MS: u64 = 50;
+const MAP_W: f32 = 5000.0;
+const MAP_H: f32 = 5000.0;
+
+const START_MASS: f32 = 10.0;
+const MAX_CELLS: usize = 16;
+const RADIUS_FACTOR: f32 = 5.0;
+const BASE_SPEED: f32 = 4.4;
+const SPEED_EXPONENT: f32 = -0.15;
+
+const PELLET_COUNT: usize = 1000;
+const PELLET_MASS: f32 = 1.0;
+const PELLET_RADIUS: f32 = 5.0;
+
+const VIRUS_COUNT: usize = 30;
+const VIRUS_MASS: f32 = 100.0;
+
+const EAT_RATIO: f32 = 1.1;
+const EAT_OVERLAP: f32 = 0.6;
+
+const MIN_MASS_EJECT: f32 = 35.0;
+const EJECT_MASS_COST: f32 = 16.0;
+const EJECT_PELLET_MASS: f32 = 13.0;
+const EJECT_SPEED: f32 = 10.0;
+const EJECT_DECEL_TICKS: u32 = 20;
+const EJECT_COOLDOWN_TICKS: u8 = 5;
+
+const MIN_MASS_SPLIT: f32 = 35.0;
+const SPLIT_BOOST: f32 = 12.0;
+const SPLIT_DECEL_TICKS: u32 = 15;
+const MERGE_BASE_TICKS: u32 = 600;
+const MERGE_MASS_FACTOR: f32 = 0.02;
+
+const DECAY_THRESHOLD: f32 = 50.0;
+const DECAY_RATE: f32 = 0.002;
+
+// Snapshot entity type tags
 const ENTITY_END: u8 = 0;
-const ENTITY_PLAYER: u8 = 1;     // 23 bytes per entity
-const ENTITY_PROJECTILE: u8 = 2; // 10 bytes per entity
+const ENTITY_PLAYER_CELL: u8 = 1;  // 17 bytes: [u16 owner, f32 x, f32 y, f32 radius, u8 color]
+const ENTITY_EJECTED: u8 = 4;      // 13 bytes: [f32 x, f32 y, f32 radius, u8 color]
+const ENTITY_VIRUS: u8 = 5;        // 8 bytes: [f32 x, f32 y]
+const ENTITY_LEADERBOARD: u8 = 6;  // 6 bytes: [u16 id, f32 mass]
+const ENTITY_SELF_STATE: u8 = 7;   // 8 bytes: [u16 id, u32 last_input_seq, u16 cell_count]
+const ENTITY_SERVER_STATS: u8 = 8; // 8 bytes: [u32 tick_us, u16 player_count, u8 budget_pct, u8 mem_mb]
+
+const CLIENT_TIMEOUT_TICKS: u32 = 200;
+const RECONNECT_GRACE_TICKS: u32 = 600;
+const MAX_DGRAMS_PER_SEC: u32 = 60;
+const MAX_INPUT_REDUNDANCY: usize = 10;
+
+// Security limits
+const MAX_ROOM_NAME_LEN: usize = 32;
+const MAX_ROOMS: usize = 100;
+const MAX_PLAYER_NAME_LEN: usize = 20;
+const MAX_CHAT_MSG_LEN: usize = 200;
+const MAX_STREAM_BUFFER: usize = 65536; // 64 KB leftover buffer cap
+const STREAM_MSG_RATE_TICKS: u32 = 4;   // min ticks (200ms) between stream messages per client
+
+// Bots
+const MIN_PLAYERS: usize = 20;
+const BOT_WANDER_TICKS: u32 = 60;
+const BOT_PELLET_RANGE: f32 = 200.0;
+const BOT_FLEE_RANGE: f32 = 300.0;
+const BOT_CHASE_RANGE: f32 = 250.0;
+
+const BOT_NAMES: &[&str] = &[
+    "Munch", "Blob", "NomNom", "Chomper", "Jelly",
+    "Dot", "Splat", "Goober", "Nibble", "Morsel",
+    "Snack", "Gulp", "Bloop", "Ooze", "Wiggles",
+];
+
+// Spatial grid
+const GRID_SIZE: f32 = 200.0;
 
 // --- Data structures ---
 
+fn process_rss_mb() -> u8 {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/statm").ok()
+            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map(|pages| (pages * 4096 / (1024 * 1024)) as u8) // pages -> MB
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    { 0 }
+}
+
+fn mass_to_radius(mass: f32) -> f32 {
+    mass.sqrt() * RADIUS_FACTOR
+}
+
+fn speed_for_mass(mass: f32) -> f32 {
+    BASE_SPEED * mass.powf(SPEED_EXPONENT)
+}
+
+struct Cell {
+    x: f32,
+    y: f32,
+    mass: f32,
+    vx: f32,
+    vy: f32,
+    boost_ticks: u32,
+    merge_cooldown: u32,
+}
+
+impl Cell {
+    fn new(x: f32, y: f32, mass: f32) -> Self {
+        Self { x, y, mass, vx: 0.0, vy: 0.0, boost_ticks: 0, merge_cooldown: 0 }
+    }
+    fn radius(&self) -> f32 { mass_to_radius(self.mass) }
+}
+
 struct Player {
-    x: f32, y: f32,
-    input: u8, prev_input: u8,
-    fx: f32, fy: f32,
-    alive: bool, respawn: u8,
+    cells: Vec<Cell>,
+    target_x: f32,
+    target_y: f32,
     last_input_seq: u32,
-    input_queue: VecDeque<(u32, u8)>, // buffered inputs from redundant packets
+    prev_actions: u8,
     name: String,
-    kills: u32,
-    deaths: u32,
+    color: u8,
+    eject_cooldown: u8,
+    is_bot: bool,
+    wander_ticks: u32,
+    wander_dx: f32,
+    wander_dy: f32,
 }
 
 impl Player {
-    fn new(name: String) -> Self {
-        Self { x: W / 2.0, y: H / 2.0, input: 0, prev_input: 0,
-               fx: 1.0, fy: 0.0, alive: true, respawn: 0, last_input_seq: 0,
-               input_queue: VecDeque::new(), name, kills: 0, deaths: 0 }
+    fn new(name: String, color: u8) -> Self {
+        let spawn_x = PELLET_RADIUS + rand_f32() * (MAP_W - 2.0 * PELLET_RADIUS);
+        let spawn_y = PELLET_RADIUS + rand_f32() * (MAP_H - 2.0 * PELLET_RADIUS);
+        Self {
+            cells: vec![Cell::new(spawn_x, spawn_y, START_MASS)],
+            target_x: 0.0, target_y: 0.0,
+            last_input_seq: 0, prev_actions: 0,
+            name, color, eject_cooldown: 0,
+            is_bot: false, wander_ticks: 0, wander_dx: 0.0, wander_dy: 0.0,
+        }
+    }
+
+    fn total_mass(&self) -> f32 {
+        self.cells.iter().map(|c| c.mass).sum()
+    }
+
+    fn center_of_mass(&self) -> (f32, f32) {
+        let total = self.total_mass();
+        if total < 0.01 { return (MAP_W / 2.0, MAP_H / 2.0); }
+        let cx: f32 = self.cells.iter().map(|c| c.x * c.mass).sum::<f32>() / total;
+        let cy: f32 = self.cells.iter().map(|c| c.y * c.mass).sum::<f32>() / total;
+        (cx, cy)
+    }
+
+    fn zoom(&self) -> f32 {
+        (64.0 / self.total_mass()).min(1.0).powf(0.4).clamp(0.05, 1.0)
+    }
+
+    fn viewport_radius(&self) -> f32 {
+        // Half-diagonal of the viewport in game units
+        let z = self.zoom();
+        // Assume ~1920x1080 screen, but be generous
+        (1200.0 / z).max(600.0)
+    }
+}
+
+static NEXT_PELLET_ID: AtomicU64 = AtomicU64::new(0);
+
+struct Pellet {
+    id: u16,
+    x: f32,
+    y: f32,
+    color: u8,
+}
+
+struct EjectedMass {
+    x: f32,
+    y: f32,
+    mass: f32,
+    vx: f32,
+    vy: f32,
+    boost_ticks: u32,
+    color: u8,
+}
+
+struct Virus {
+    x: f32,
+    y: f32,
+    fed_count: u8,
+}
+
+
+struct World {
+    players: HashMap<u64, Player>,
+    pellets: Vec<Pellet>,
+    ejected: Vec<EjectedMass>,
+    viruses: Vec<Virus>,
+}
+
+impl World {
+    fn new() -> Self {
+        let mut w = Self {
+            players: HashMap::new(),
+            pellets: Vec::new(),
+            ejected: Vec::new(),
+            viruses: Vec::new(),
+        };
+        // Spawn initial pellets
+        for _ in 0..PELLET_COUNT {
+            w.pellets.push(random_pellet());
+        }
+        // Spawn initial viruses
+        for _ in 0..VIRUS_COUNT {
+            w.viruses.push(random_virus());
+        }
+        w
+    }
+}
+
+fn rand_f32() -> f32 {
+    // Simple fast PRNG using thread-local state — good enough for pellet spawning
+    use std::cell::Cell;
+    thread_local! {
+        static STATE: Cell<u64> = Cell::new(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64
+        );
+    }
+    STATE.with(|s| {
+        let mut x = s.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        s.set(x);
+        (x as u32 as f32) / (u32::MAX as f32)
+    })
+}
+
+fn random_pellet() -> Pellet {
+    let id = (NEXT_PELLET_ID.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
+    Pellet {
+        id,
+        x: rand_f32() * MAP_W,
+        y: rand_f32() * MAP_H,
+        color: (rand_f32() * 8.0) as u8,
+    }
+}
+
+fn random_virus() -> Virus {
+    Virus {
+        x: 100.0 + rand_f32() * (MAP_W - 200.0),
+        y: 100.0 + rand_f32() * (MAP_H - 200.0),
+        fed_count: 0,
     }
 }
 
@@ -74,41 +291,28 @@ struct Session {
     id: u64,
     name: String,
     room_name: String,
-    disconnected_tick: Option<u32>, // Some(tick) if disconnected, None if connected
+    disconnected_tick: Option<u32>,
 }
 
 type Sessions = Arc<RwLock<HashMap<String, Session>>>;
 
-struct Projectile { x: f32, y: f32, dx: f32, dy: f32, owner: u64, ttl: u8 }
-
-struct World {
-    players: HashMap<u64, Player>,
-    projectiles: Vec<Projectile>,
-    history: VecDeque<HashMap<u64, (f32, f32)>>, // position history for lag comp
-}
-
-impl World {
-    fn new() -> Self {
-        Self { players: HashMap::new(), projectiles: Vec::new(), history: VecDeque::new() }
-    }
-}
-
-const MAX_DGRAMS_PER_SEC: u32 = 60; // 3x tick rate — allows bursts but blocks floods
-
 struct ClientHandle {
     snap_tx: watch::Sender<Vec<u8>>,
-    rewind_ticks: f32, // EWMA-smoothed estimate of client view delay in ticks
-    last_active_tick: u32, // tick of last received datagram (for timeout)
-    dgram_count: u32,      // datagrams received in current rate window
-    rate_window_tick: u32, // tick at which the current rate window started
+    rewind_ticks: f32,
+    last_active_tick: u32,
+    dgram_count: u32,
+    rate_window_tick: u32,
+    killed_by: Option<u64>, // player id of killer (for spectating after death)
 }
 
 struct Room {
+    #[allow(dead_code)]
     name: String,
     world: Mutex<World>,
     clients: Mutex<HashMap<u64, ClientHandle>>,
     event_tx: broadcast::Sender<(u64, String)>,
     tick_count: AtomicU32,
+    last_tick_us: AtomicU32, // smoothed tick duration in microseconds
 }
 
 impl Room {
@@ -118,47 +322,51 @@ impl Room {
             name: name.to_string(),
             world: Mutex::new(World::new()),
             clients: Mutex::new(HashMap::new()),
-            event_tx, tick_count: AtomicU32::new(0),
+            event_tx,
+            tick_count: AtomicU32::new(0),
+            last_tick_us: AtomicU32::new(0),
         }
     }
 }
 
 type Rooms = Arc<RwLock<HashMap<String, Arc<Room>>>>;
 
-// --- Persistence ---
+// --- Spatial grid for collision detection ---
 
-const STATE_DIR: &str = "state";
-
-#[derive(Serialize, Deserialize, Default)]
-struct RoomState {
-    scores: HashMap<String, PlayerScore>, // keyed by player name
+struct SpatialGrid {
+    cells: HashMap<(i32, i32), Vec<(u64, usize)>>, // (player_id, cell_index)
 }
 
-#[derive(Serialize, Deserialize, Clone)]
-struct PlayerScore {
-    kills: u32,
-    deaths: u32,
-}
+impl SpatialGrid {
+    fn new() -> Self { Self { cells: HashMap::new() } }
 
-fn load_room_state(room_name: &str) -> RoomState {
-    let path = std::path::Path::new(STATE_DIR).join(format!("{room_name}.json"));
-    std::fs::read_to_string(&path).ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
+    fn key(x: f32, y: f32) -> (i32, i32) {
+        ((x / GRID_SIZE) as i32, (y / GRID_SIZE) as i32)
+    }
 
-fn save_room_state(room_name: &str, state: &RoomState) {
-    let _ = std::fs::create_dir_all(STATE_DIR);
-    let path = std::path::Path::new(STATE_DIR).join(format!("{room_name}.json"));
-    if let Ok(json) = serde_json::to_string_pretty(state) {
-        let _ = std::fs::write(path, json);
+    fn insert(&mut self, x: f32, y: f32, player_id: u64, cell_idx: usize) {
+        self.cells.entry(Self::key(x, y)).or_default().push((player_id, cell_idx));
+    }
+
+    fn nearby(&self, x: f32, y: f32) -> impl Iterator<Item = &(u64, usize)> {
+        let (gx, gy) = Self::key(x, y);
+        let mut result = Vec::new();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(v) = self.cells.get(&(gx + dx, gy + dy)) {
+                    result.extend(v.iter());
+                }
+            }
+        }
+        result.into_iter()
     }
 }
+
+// --- Room management ---
 
 fn reap_stale_clients(room: &Room, sessions: &Sessions) {
     let tick = room.tick_count.load(Ordering::Relaxed);
 
-    // 1. Disconnect clients with no recent datagrams
     let stale: Vec<u64> = {
         let clients = room.clients.lock().unwrap();
         clients.iter()
@@ -174,7 +382,6 @@ fn reap_stale_clients(room: &Room, sessions: &Sessions) {
                 let name = world.players.get(&id).map(|p| p.name.as_str()).unwrap_or("?");
                 println!("Client {id} ({name}) timed out (grace period started)");
                 clients.remove(&id);
-                // Mark session as disconnected (player stays in world for grace period)
                 let mut sess = sessions.write().unwrap();
                 for s in sess.values_mut() {
                     if s.id == id && s.disconnected_tick.is_none() {
@@ -185,7 +392,6 @@ fn reap_stale_clients(room: &Room, sessions: &Sessions) {
         }
     }
 
-    // 2. Remove players whose grace period has expired (no reconnection)
     let expired: Vec<(u64, String)> = {
         let sess = sessions.read().unwrap();
         sess.values()
@@ -207,10 +413,13 @@ fn reap_stale_clients(room: &Room, sessions: &Sessions) {
     }
 }
 
-fn get_or_create_room(rooms: &Rooms, name: &str) -> Arc<Room> {
-    if let Some(room) = rooms.read().unwrap().get(name) { return Arc::clone(room); }
-    rooms.write().unwrap().entry(name.to_string())
-        .or_insert_with(|| Arc::new(Room::new(name))).clone()
+fn get_or_create_room(rooms: &Rooms, name: &str) -> Option<Arc<Room>> {
+    let name = &name[..name.len().min(MAX_ROOM_NAME_LEN)];
+    if let Some(room) = rooms.read().unwrap().get(name) { return Some(Arc::clone(room)); }
+    let mut w = rooms.write().unwrap();
+    if w.len() >= MAX_ROOMS && !w.contains_key(name) { return None; }
+    Some(w.entry(name.to_string())
+        .or_insert_with(|| Arc::new(Room::new(name))).clone())
 }
 
 // --- Simulation ---
@@ -220,176 +429,741 @@ fn tick_room(room: &Room) {
     let mut world = room.world.lock().unwrap();
     if world.players.is_empty() { return; }
 
-    let World { players, projectiles, history } = &mut *world;
-    let hit_dist_sq = (PLAYER_RADIUS + BULLET_RADIUS).powi(2);
-    let mut new_projs = Vec::new();
+    // 1. Process inputs + move cells
+    let player_ids: Vec<u64> = world.players.keys().copied().collect();
+    let mut new_ejected: Vec<EjectedMass> = Vec::new();
+    let mut new_cells: Vec<(u64, Cell)> = Vec::new(); // (player_id, new_cell) for splits
 
-    // 1. Process inputs (dequeue from redundancy buffer first)
-    for (&id, p) in players.iter_mut() {
-        if let Some((seq, mask)) = p.input_queue.pop_front() {
-            p.input = mask;
-            p.last_input_seq = seq;
+    for &pid in &player_ids {
+        let player = match world.players.get_mut(&pid) {
+            Some(p) => p,
+            None => continue,
+        };
+
+        // Decrement eject cooldown
+        player.eject_cooldown = player.eject_cooldown.saturating_sub(1);
+
+        let tx = player.target_x;
+        let ty = player.target_y;
+        let actions = player.prev_actions;
+
+        // Move each cell toward target direction
+        for cell in &mut player.cells {
+            if cell.boost_ticks > 0 {
+                // Decelerating boost (post-split or post-eject)
+                let frac = cell.boost_ticks as f32 / SPLIT_DECEL_TICKS as f32;
+                cell.x += cell.vx * frac;
+                cell.y += cell.vy * frac;
+                cell.boost_ticks -= 1;
+                if cell.boost_ticks == 0 {
+                    cell.vx = 0.0;
+                    cell.vy = 0.0;
+                }
+            } else {
+                // Normal movement toward target direction
+                let speed = speed_for_mass(cell.mass);
+                let len = (tx * tx + ty * ty).sqrt();
+                if len > 0.01 {
+                    cell.x += (tx / len) * speed;
+                    cell.y += (ty / len) * speed;
+                }
+            }
+            let r = cell.radius();
+            cell.x = cell.x.clamp(r, MAP_W - r);
+            cell.y = cell.y.clamp(r, MAP_H - r);
+
+            // Decrement merge cooldown
+            cell.merge_cooldown = cell.merge_cooldown.saturating_sub(1);
         }
-        if !p.alive {
-            p.respawn = p.respawn.saturating_sub(1);
-            if p.respawn == 0 { p.alive = true; p.x = W / 2.0; p.y = H / 2.0; }
-            p.prev_input = p.input;
-            continue;
+
+        // Split (edge-triggered: bit 0)
+        if actions & 1 != 0 && player.prev_actions & 1 == 0 {
+            // noop here — edge detection happens in datagram reader
         }
-        let (mut dx, mut dy) = (0.0f32, 0.0f32);
-        if p.input & 1 != 0 { dy -= 1.0; }
-        if p.input & 2 != 0 { dx -= 1.0; }
-        if p.input & 4 != 0 { dy += 1.0; }
-        if p.input & 8 != 0 { dx += 1.0; }
-        if dx != 0.0 || dy != 0.0 {
-            let len = (dx * dx + dy * dy).sqrt();
-            dx /= len; dy /= len;
-            p.fx = dx; p.fy = dy;
-            p.x = (p.x + dx * SPEED).clamp(PLAYER_RADIUS, W - PLAYER_RADIUS);
-            p.y = (p.y + dy * SPEED).clamp(PLAYER_RADIUS, H - PLAYER_RADIUS);
+        // We check split from prev_actions tracking in tick input processing
+        // Actually, let's handle split directly from the action flag
+        // The client sets bit 0 once on press and clears after send
+        if actions & 1 != 0 {
+            let mut splits = Vec::new();
+            // Sort cells by mass descending for split priority
+            let mut indices: Vec<usize> = (0..player.cells.len()).collect();
+            indices.sort_by(|&a, &b| player.cells[b].mass.partial_cmp(&player.cells[a].mass).unwrap());
+            let current_count = player.cells.len();
+            let mut added = 0;
+            for &idx in &indices {
+                if current_count + added >= MAX_CELLS { break; }
+                if player.cells[idx].mass < MIN_MASS_SPLIT { continue; }
+                let half = player.cells[idx].mass / 2.0;
+                let len = (tx * tx + ty * ty).sqrt().max(0.01);
+                let dx = tx / len;
+                let dy = ty / len;
+                splits.push((idx, half, dx, dy));
+                added += 1;
+            }
+            for (idx, half, dx, dy) in splits {
+                player.cells[idx].mass = half;
+                let mut new_cell = Cell::new(player.cells[idx].x, player.cells[idx].y, half);
+                new_cell.vx = dx * SPLIT_BOOST;
+                new_cell.vy = dy * SPLIT_BOOST;
+                new_cell.boost_ticks = SPLIT_DECEL_TICKS;
+                new_cell.merge_cooldown = MERGE_BASE_TICKS + (half * MERGE_MASS_FACTOR) as u32;
+                new_cells.push((pid, new_cell));
+            }
         }
-        if (p.input & 16 != 0) && (p.prev_input & 16 == 0) {
-            new_projs.push(Projectile {
-                x: p.x + p.fx * (PLAYER_RADIUS + BULLET_RADIUS + 1.0),
-                y: p.y + p.fy * (PLAYER_RADIUS + BULLET_RADIUS + 1.0),
-                dx: p.fx * BULLET_SPEED, dy: p.fy * BULLET_SPEED,
-                owner: id, ttl: BULLET_TTL,
-            });
+
+        // Eject mass (level-triggered: bit 1, server rate-limits)
+        if actions & 2 != 0 && player.eject_cooldown == 0 {
+            // Find largest cell with enough mass
+            if let Some(idx) = player.cells.iter().enumerate()
+                .filter(|(_, c)| c.mass >= MIN_MASS_EJECT)
+                .max_by(|(_, a), (_, b)| a.mass.partial_cmp(&b.mass).unwrap())
+                .map(|(i, _)| i)
+            {
+                let cell = &mut player.cells[idx];
+                cell.mass -= EJECT_MASS_COST;
+                let len = (tx * tx + ty * ty).sqrt().max(0.01);
+                let dx = tx / len;
+                let dy = ty / len;
+                let r = cell.radius();
+                new_ejected.push(EjectedMass {
+                    x: cell.x + dx * (r + 5.0),
+                    y: cell.y + dy * (r + 5.0),
+                    mass: EJECT_PELLET_MASS,
+                    vx: dx * EJECT_SPEED,
+                    vy: dy * EJECT_SPEED,
+                    boost_ticks: EJECT_DECEL_TICKS,
+                    color: player.color,
+                });
+                player.eject_cooldown = EJECT_COOLDOWN_TICKS;
+            }
         }
-        p.prev_input = p.input;
+
+        // Clear edge-triggered actions (split)
+        // prev_actions is updated in the datagram reader
     }
 
-    // 2. Lag compensation — check new projectiles against interpolated historical positions
-    let clients = room.clients.lock().unwrap();
-    let mut lag_hits: Vec<(u64, u64)> = Vec::new(); // (attacker, victim)
-    let mut hit_proj_owners = Vec::new();
-    for proj in &new_projs {
-        let rewind = clients.get(&proj.owner).map(|c| c.rewind_ticks).unwrap_or(0.0);
-        if rewind < 0.5 { continue; }
-        // Interpolate between two history entries for sub-tick accuracy
-        let target = (history.len() as f32 - 1.0 - rewind).max(0.0);
-        let idx_a = (target.floor() as usize).min(history.len().saturating_sub(1));
-        let idx_b = (idx_a + 1).min(history.len().saturating_sub(1));
-        let frac = target - target.floor();
-        if let (Some(hist_a), Some(hist_b)) = (history.get(idx_a), history.get(idx_b)) {
-            for (&pid, &(ax, ay)) in hist_a {
-                if pid == proj.owner { continue; }
-                if !players.get(&pid).map_or(false, |p| p.alive) { continue; }
-                let (bx, by) = hist_b.get(&pid).copied().unwrap_or((ax, ay));
-                let hx = ax + (bx - ax) * frac;
-                let hy = ay + (by - ay) * frac;
-                let (ddx, ddy) = (proj.x - hx, proj.y - hy);
-                if ddx * ddx + ddy * ddy < hit_dist_sq {
-                    lag_hits.push((proj.owner, pid));
-                    hit_proj_owners.push(proj.owner);
+    // Add new cells from splits
+    for (pid, cell) in new_cells {
+        if let Some(player) = world.players.get_mut(&pid) {
+            if player.cells.len() < MAX_CELLS {
+                player.cells.push(cell);
+            }
+        }
+    }
+    world.ejected.extend(new_ejected);
+
+    // 2. Same-player cell physics (push apart or merge)
+    for player in world.players.values_mut() {
+        if player.cells.len() < 2 { continue; }
+        let n = player.cells.len();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let dx = player.cells[j].x - player.cells[i].x;
+                let dy = player.cells[j].y - player.cells[i].y;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let ri = player.cells[i].radius();
+                let rj = player.cells[j].radius();
+                let overlap = ri + rj - dist;
+                if overlap <= 0.0 { continue; }
+
+                // Can merge?
+                if player.cells[i].merge_cooldown == 0 && player.cells[j].merge_cooldown == 0 {
+                    // Merge j into i
+                    let mass_j = player.cells[j].mass;
+                    player.cells[i].mass += mass_j;
+                    player.cells[j].mass = 0.0; // mark for removal
+                } else {
+                    // Push apart
+                    if dist > 0.01 {
+                        let push = overlap * 0.5;
+                        let nx = dx / dist;
+                        let ny = dy / dist;
+                        player.cells[i].x -= nx * push;
+                        player.cells[i].y -= ny * push;
+                        player.cells[j].x += nx * push;
+                        player.cells[j].y += ny * push;
+                    }
+                }
+            }
+        }
+        // Remove merged (mass=0) cells
+        player.cells.retain(|c| c.mass > 0.1);
+    }
+
+    // 3. Build spatial grid for player cells
+    let mut grid = SpatialGrid::new();
+    for (&pid, player) in &world.players {
+        for (ci, cell) in player.cells.iter().enumerate() {
+            grid.insert(cell.x, cell.y, pid, ci);
+        }
+    }
+
+    // 4. Player eating player (cross-player cell collision)
+    let mut eat_events: Vec<(u64, usize, u64, usize)> = Vec::new(); // (eater_pid, eater_ci, victim_pid, victim_ci)
+    for (&pid, player) in &world.players {
+        for (ci, cell) in player.cells.iter().enumerate() {
+            let r = cell.radius();
+            for &(other_pid, other_ci) in grid.nearby(cell.x, cell.y) {
+                if other_pid == pid { continue; }
+                if let Some(other_player) = world.players.get(&other_pid) {
+                    if other_ci >= other_player.cells.len() { continue; }
+                    let other_cell = &other_player.cells[other_ci];
+                    let or = other_cell.radius();
+                    if r <= or * EAT_RATIO { continue; }
+                    let dx = cell.x - other_cell.x;
+                    let dy = cell.y - other_cell.y;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist < r - or * EAT_OVERLAP {
+                        eat_events.push((pid, ci, other_pid, other_ci));
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply eat events
+    let mut killed_cells: HashMap<u64, Vec<usize>> = HashMap::new();
+    let mut kill_feed: Vec<(String, String)> = Vec::new();
+    for (eater_pid, eater_ci, victim_pid, victim_ci) in &eat_events {
+        if killed_cells.get(victim_pid).map_or(false, |v| v.contains(victim_ci)) { continue; }
+        if let (Some(eater), Some(victim)) = (
+            world.players.get(eater_pid),
+            world.players.get(victim_pid),
+        ) {
+            if *eater_ci < eater.cells.len() && *victim_ci < victim.cells.len() {
+                let victim_mass = victim.cells[*victim_ci].mass;
+                killed_cells.entry(*victim_pid).or_default().push(*victim_ci);
+                // We'll apply mass transfer after
+                if let Some(e) = world.players.get_mut(eater_pid) {
+                    if *eater_ci < e.cells.len() {
+                        e.cells[*eater_ci].mass += victim_mass;
+                    }
+                }
+            }
+        }
+    }
+    // Remove eaten cells, build kill feed
+    for (victim_pid, mut indices) in killed_cells {
+        // Pre-lookup eater name before mutable borrow
+        let eater_name = eat_events.iter()
+            .find(|(_, _, vp, _)| *vp == victim_pid)
+            .and_then(|(ep, _, _, _)| world.players.get(ep).map(|p| p.name.clone()));
+
+        if let Some(player) = world.players.get_mut(&victim_pid) {
+            indices.sort_unstable();
+            indices.dedup();
+            for &i in indices.iter().rev() {
+                if i < player.cells.len() {
+                    player.cells.swap_remove(i);
+                }
+            }
+            if player.cells.is_empty() {
+                if let Some(ename) = eater_name {
+                    kill_feed.push((ename, player.name.clone()));
+                }
+            }
+        }
+    }
+    // Remove dead players and send kill events
+    let dead: Vec<u64> = world.players.iter()
+        .filter(|(_, p)| p.cells.is_empty())
+        .map(|(&id, _)| id)
+        .collect();
+    for (ename, vname) in &kill_feed {
+        let _ = room.event_tx.send((u64::MAX, format!("!event:eat:{ename}:{vname}")));
+    }
+    // Set killed_by on dead clients so they can spectate their killer
+    {
+        let mut clients = room.clients.lock().unwrap();
+        for &victim_id in &dead {
+            if let Some(client) = clients.get_mut(&victim_id) {
+                // Find who ate them
+                let killer_id = eat_events.iter()
+                    .find(|(_, _, vp, _)| *vp == victim_id)
+                    .map(|(ep, _, _, _)| *ep);
+                client.killed_by = killer_id;
+            }
+        }
+    }
+    for &id in &dead {
+        world.players.remove(&id);
+    }
+
+    // 5. Pellet consumption (destructure to get independent borrows)
+    let World { players, pellets, ejected, viruses } = &mut *world;
+    let mut eaten_pellet_ids: Vec<u16> = Vec::new();
+    for player in players.values_mut() {
+        for cell in &mut player.cells {
+            let r = cell.radius();
+            for pellet in pellets.iter() {
+                let dx = cell.x - pellet.x;
+                let dy = cell.y - pellet.y;
+                if dx * dx + dy * dy < (r + PELLET_RADIUS) * (r + PELLET_RADIUS) {
+                    cell.mass += PELLET_MASS;
+                    eaten_pellet_ids.push(pellet.id);
+                }
+            }
+        }
+    }
+    eaten_pellet_ids.sort_unstable();
+    eaten_pellet_ids.dedup();
+    for &id in &eaten_pellet_ids {
+        let _ = room.event_tx.send((u64::MAX, format!("!pellet:eat:{id}")));
+    }
+    pellets.retain(|p| !eaten_pellet_ids.contains(&p.id));
+
+    // 6. Ejected mass consumption
+    let mut eaten_ejected: Vec<usize> = Vec::new();
+    for player in players.values_mut() {
+        for cell in &mut player.cells {
+            let r = cell.radius();
+            for (ei, ej) in ejected.iter().enumerate() {
+                if ej.boost_ticks > 0 { continue; }
+                let er = mass_to_radius(ej.mass);
+                let dx = cell.x - ej.x;
+                let dy = cell.y - ej.y;
+                if dx * dx + dy * dy < (r + er) * (r + er) && r > er * EAT_RATIO {
+                    cell.mass += ej.mass;
+                    eaten_ejected.push(ei);
+                }
+            }
+        }
+    }
+    eaten_ejected.sort_unstable();
+    eaten_ejected.dedup();
+    for i in eaten_ejected.into_iter().rev() {
+        ejected.swap_remove(i);
+    }
+
+    // 7. Virus interaction (still using destructured fields)
+    let virus_r = mass_to_radius(VIRUS_MASS);
+    let mut virus_fed_spawns: Vec<(f32, f32, f32, f32)> = Vec::new(); // (src_x, src_y, dx, dy)
+    let mut popped_viruses: Vec<usize> = Vec::new();
+
+    // Check ejected mass feeding viruses
+    let mut eaten_ej_by_virus: Vec<usize> = Vec::new();
+    for (ei, ej) in ejected.iter().enumerate() {
+        if ej.boost_ticks == 0 { continue; }
+        for (_vi, virus) in viruses.iter_mut().enumerate() {
+            let dx = ej.x - virus.x;
+            let dy = ej.y - virus.y;
+            if dx * dx + dy * dy < (virus_r + mass_to_radius(ej.mass)).powi(2) {
+                virus.fed_count += 1;
+                eaten_ej_by_virus.push(ei);
+                if virus.fed_count >= 7 {
+                    virus.fed_count = 0;
+                    let len = (ej.vx * ej.vx + ej.vy * ej.vy).sqrt().max(0.01);
+                    virus_fed_spawns.push((virus.x, virus.y, ej.vx / len, ej.vy / len));
+                }
+                break;
+            }
+        }
+    }
+    eaten_ej_by_virus.sort_unstable();
+    eaten_ej_by_virus.dedup();
+    for i in eaten_ej_by_virus.into_iter().rev() {
+        ejected.swap_remove(i);
+    }
+
+    // Spawn new viruses from fed viruses
+    for (sx, sy, dx, dy) in &virus_fed_spawns {
+        viruses.push(Virus {
+            x: (sx + dx * 100.0).clamp(50.0, MAP_W - 50.0),
+            y: (sy + dy * 100.0).clamp(50.0, MAP_H - 50.0),
+            fed_count: 0,
+        });
+    }
+
+    // Check large players touching viruses (pop)
+    let mut pop_events: Vec<(u64, usize)> = Vec::new();
+    for (&pid, player) in players.iter() {
+        for cell in &player.cells {
+            let r = cell.radius();
+            if r <= virus_r { continue; }
+            for (vi, virus) in viruses.iter().enumerate() {
+                if popped_viruses.contains(&vi) { continue; }
+                let dx = cell.x - virus.x;
+                let dy = cell.y - virus.y;
+                if dx * dx + dy * dy < (r + virus_r) * (r + virus_r) {
+                    pop_events.push((pid, vi));
+                    popped_viruses.push(vi);
                     break;
                 }
             }
         }
     }
-    drop(clients);
-
-    for &(attacker, victim) in &lag_hits {
-        let aname = players.get(&attacker).map(|p| p.name.clone()).unwrap_or_default();
-        let vname = players.get(&victim).map(|p| p.name.clone()).unwrap_or_default();
-        if let Some(p) = players.get_mut(&victim) {
-            if p.alive {
-                p.alive = false; p.respawn = RESPAWN_TICKS; p.deaths += 1;
-                let _ = room.event_tx.send((u64::MAX, format!("!event:kill:{aname}:{vname}")));
-            }
-        }
-        if let Some(p) = players.get_mut(&attacker) { p.kills += 1; }
-    }
-    // Remove projectiles that scored lag comp hits, add the rest
-    new_projs.retain(|proj| !hit_proj_owners.contains(&proj.owner));
-    projectiles.extend(new_projs);
-
-    // 3. Move projectiles
-    for proj in projectiles.iter_mut() {
-        proj.x += proj.dx; proj.y += proj.dy;
-        proj.ttl = proj.ttl.saturating_sub(1);
-    }
-
-    // 4. Normal collisions
-    let mut dead = Vec::new();
-    let mut kill_msgs: Vec<(u64, u64)> = Vec::new(); // (attacker_id, victim_id)
-    for (i, proj) in projectiles.iter().enumerate() {
-        if proj.ttl == 0 || proj.x < 0.0 || proj.x > W || proj.y < 0.0 || proj.y > H {
-            dead.push(i); continue;
-        }
-        for (&pid, player) in players.iter_mut() {
-            if pid != proj.owner && player.alive {
-                let (ddx, ddy) = (proj.x - player.x, proj.y - player.y);
-                if ddx * ddx + ddy * ddy < hit_dist_sq {
-                    player.alive = false; player.respawn = RESPAWN_TICKS; player.deaths += 1;
-                    dead.push(i);
-                    kill_msgs.push((proj.owner, pid));
-                    break;
+    // Apply virus pops
+    for (pid, _vi) in &pop_events {
+        if let Some(player) = players.get_mut(pid) {
+            if let Some(idx) = player.cells.iter().enumerate()
+                .max_by(|(_, a), (_, b)| a.mass.partial_cmp(&b.mass).unwrap())
+                .map(|(i, _)| i)
+            {
+                let cell_mass = player.cells[idx].mass;
+                let current_count = player.cells.len();
+                let max_new = MAX_CELLS.saturating_sub(current_count);
+                let fragment_count = max_new.min(8);
+                if fragment_count > 0 {
+                    let frag_mass = cell_mass / (fragment_count + 1) as f32;
+                    player.cells[idx].mass = frag_mass;
+                    let cx = player.cells[idx].x;
+                    let cy = player.cells[idx].y;
+                    for i in 0..fragment_count {
+                        let angle = (i as f32 / fragment_count as f32) * std::f32::consts::TAU;
+                        let mut frag = Cell::new(cx, cy, frag_mass);
+                        frag.vx = angle.cos() * SPLIT_BOOST;
+                        frag.vy = angle.sin() * SPLIT_BOOST;
+                        frag.boost_ticks = SPLIT_DECEL_TICKS;
+                        frag.merge_cooldown = MERGE_BASE_TICKS + (frag_mass * MERGE_MASS_FACTOR) as u32;
+                        player.cells.push(frag);
+                    }
                 }
             }
         }
     }
-    dead.sort_unstable(); dead.dedup();
-    for i in dead.into_iter().rev() { projectiles.swap_remove(i); }
-    for (attacker, victim) in kill_msgs {
-        if let Some(p) = players.get_mut(&attacker) { p.kills += 1; }
-        let aname = players.get(&attacker).map(|p| p.name.as_str()).unwrap_or("?");
-        let vname = players.get(&victim).map(|p| p.name.as_str()).unwrap_or("?");
-        let _ = room.event_tx.send((u64::MAX, format!("!event:kill:{aname}:{vname}")));
+    popped_viruses.sort_unstable();
+    popped_viruses.dedup();
+    for i in popped_viruses.into_iter().rev() {
+        if i < viruses.len() {
+            viruses.swap_remove(i);
+        }
     }
 
-    // 5. Push position history (for lag compensation)
-    let positions: HashMap<u64, (f32, f32)> = players.iter()
-        .map(|(&id, p)| (id, (p.x, p.y))).collect();
-    history.push_back(positions);
-    while history.len() > HISTORY_LEN { history.pop_front(); }
+    // 8. Move ejected mass
+    for ej in ejected.iter_mut() {
+        if ej.boost_ticks > 0 {
+            let frac = ej.boost_ticks as f32 / EJECT_DECEL_TICKS as f32;
+            ej.x += ej.vx * frac;
+            ej.y += ej.vy * frac;
+            ej.boost_ticks -= 1;
+            ej.x = ej.x.clamp(0.0, MAP_W);
+            ej.y = ej.y.clamp(0.0, MAP_H);
+        }
+    }
 
-    // 6. Build per-client snapshots with tagged entity format
-    //    [u32 tick] [u8 type, u16 count, u8 per_entity_bytes, data...]... [u8 0 = end]
+    // 9. Mass decay
+    for player in players.values_mut() {
+        for cell in &mut player.cells {
+            if cell.mass > DECAY_THRESHOLD {
+                cell.mass -= cell.mass * DECAY_RATE;
+            }
+        }
+    }
+
+    // 10. Respawn pellets
+    while pellets.len() < PELLET_COUNT {
+        let p = random_pellet();
+        let _ = room.event_tx.send((u64::MAX, format!(
+            "!pellet:spawn:{}:{}:{}:{}",
+            p.id, p.x as i32, p.y as i32, p.color
+        )));
+        pellets.push(p);
+    }
+
+    // 11. Respawn viruses
+    while viruses.len() < VIRUS_COUNT {
+        viruses.push(random_virus());
+    }
+
+    // 12. Bot lifecycle — maintain MIN_PLAYERS in the room
+    let bot_count = players.values().filter(|p| p.is_bot).count();
+    let total = players.len();
+
+    // Spawn bots if needed
+    while total + (players.len() - total) < MIN_PLAYERS && players.len() < MIN_PLAYERS {
+        let bot_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let name_idx = bot_id as usize % BOT_NAMES.len();
+        let color = (bot_id % 12) as u8;
+        let mut bot = Player::new(BOT_NAMES[name_idx].to_string(), color);
+        bot.is_bot = true;
+        // Random initial wander direction
+        let angle = rand_f32() * std::f32::consts::TAU;
+        bot.wander_dx = angle.cos();
+        bot.wander_dy = angle.sin();
+        bot.wander_ticks = (rand_f32() * BOT_WANDER_TICKS as f32) as u32 + 20;
+        let _ = room.event_tx.send((u64::MAX, format!("!name:{bot_id}:{}", BOT_NAMES[name_idx])));
+        players.insert(bot_id, bot);
+    }
+
+    // Remove excess bots when humans join (keep at least MIN_PLAYERS total)
+    if total > MIN_PLAYERS && bot_count > 0 {
+        // Find smallest bot to remove
+        let remove_id = players.iter()
+            .filter(|(_, p)| p.is_bot)
+            .min_by(|(_, a), (_, b)| a.total_mass().partial_cmp(&b.total_mass()).unwrap())
+            .map(|(&id, _)| id);
+        if let Some(id) = remove_id {
+            if let Some(bot) = players.get(&id) {
+                let name = bot.name.clone();
+                let _ = room.event_tx.send((u64::MAX, format!("!event:leave:{name}")));
+            }
+            players.remove(&id);
+        }
+    }
+
+    // 13. Bot AI — compute inputs for each bot
+    // Collect non-bot cell positions for AI decision-making
+    let other_cells: Vec<(u64, f32, f32, f32, bool)> = players.iter()
+        .flat_map(|(&pid, p)| {
+            p.cells.iter().map(move |c| (pid, c.x, c.y, c.radius(), p.is_bot))
+        })
+        .collect();
+    let pellet_positions: Vec<(f32, f32)> = pellets.iter().map(|p| (p.x, p.y)).collect();
+
+    let bot_ids: Vec<u64> = players.iter()
+        .filter(|(_, p)| p.is_bot)
+        .map(|(&id, _)| id)
+        .collect();
+
+    for &bot_id in &bot_ids {
+        let bot = match players.get_mut(&bot_id) {
+            Some(p) => p,
+            None => continue,
+        };
+        let (bx, by) = bot.center_of_mass();
+        let br = bot.cells.iter().map(|c| c.radius()).fold(0.0f32, f32::max);
+
+        // Decrement wander timer
+        bot.wander_ticks = bot.wander_ticks.saturating_sub(1);
+
+        let mut tx = bot.wander_dx;
+        let mut ty = bot.wander_dy;
+        let mut action = 0u8;
+        let mut decided = false;
+
+        // Priority 1: Flee from larger nearby cells
+        let mut flee_dx = 0.0f32;
+        let mut flee_dy = 0.0f32;
+        let mut flee = false;
+        for &(pid, cx, cy, cr, _) in &other_cells {
+            if pid == bot_id { continue; }
+            let dx = cx - bx;
+            let dy = cy - by;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist < BOT_FLEE_RANGE && cr > br * 1.2 {
+                flee_dx -= dx / dist.max(1.0);
+                flee_dy -= dy / dist.max(1.0);
+                flee = true;
+            }
+        }
+        if flee {
+            let len = (flee_dx * flee_dx + flee_dy * flee_dy).sqrt().max(0.01);
+            tx = flee_dx / len;
+            ty = flee_dy / len;
+            decided = true;
+        }
+
+        // Priority 2: Chase smaller nearby cells
+        if !decided {
+            let mut best_dist = BOT_CHASE_RANGE;
+            let mut chase_target = None;
+            for &(pid, cx, cy, cr, is_bot_target) in &other_cells {
+                if pid == bot_id { continue; }
+                if is_bot_target { continue; } // don't chase other bots
+                let dx = cx - bx;
+                let dy = cy - by;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < best_dist && br > cr * EAT_RATIO {
+                    best_dist = dist;
+                    chase_target = Some((dx, dy, dist));
+                }
+            }
+            if let Some((dx, dy, dist)) = chase_target {
+                tx = dx / dist.max(0.01);
+                ty = dy / dist.max(0.01);
+                decided = true;
+                // Maybe split to reach them
+                if dist < SPLIT_BOOST * SPLIT_DECEL_TICKS as f32 * 3.0 && rand_f32() < 0.05 {
+                    action |= 1; // split
+                }
+            }
+        }
+
+        // Priority 3: Seek nearest pellet
+        if !decided {
+            let mut best_dist = BOT_PELLET_RANGE;
+            let mut pellet_target = None;
+            for &(px, py) in &pellet_positions {
+                let dx = px - bx;
+                let dy = py - by;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < best_dist {
+                    best_dist = dist;
+                    pellet_target = Some((dx, dy, dist));
+                }
+            }
+            if let Some((dx, dy, dist)) = pellet_target {
+                tx = dx / dist.max(0.01);
+                ty = dy / dist.max(0.01);
+                decided = true;
+            }
+        }
+
+        // Priority 4: Wander (new random direction when timer expires)
+        if !decided {
+            if bot.wander_ticks == 0 {
+                let angle = rand_f32() * std::f32::consts::TAU;
+                bot.wander_dx = angle.cos();
+                bot.wander_dy = angle.sin();
+                bot.wander_ticks = (rand_f32() * BOT_WANDER_TICKS as f32) as u32 + 20;
+            }
+            tx = bot.wander_dx;
+            ty = bot.wander_dy;
+        }
+
+        bot.target_x = tx;
+        bot.target_y = ty;
+        bot.prev_actions = action;
+    }
+
+    // 14. Build leaderboard (top 10 by total mass)
+    let mut leaders: Vec<(u64, f32)> = players.iter()
+        .map(|(&id, p)| (id, p.total_mass()))
+        .collect();
+    leaders.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+    leaders.truncate(10);
+
+    // 15. Build per-client snapshots
     let clients = room.clients.lock().unwrap();
-    let vis_sq = VISIBILITY_RADIUS * VISIBILITY_RADIUS;
 
     for (&client_id, handle) in clients.iter() {
-        let (cx, cy) = players.get(&client_id).map(|p| (p.x, p.y)).unwrap_or((W / 2.0, H / 2.0));
+        // Determine camera: own player, or spectate killer if dead
+        let (cam_x, cam_y, zoom, view_r, _is_dead) = if let Some(player) = players.get(&client_id) {
+            let (cx, cy) = player.center_of_mass();
+            (cx, cy, player.zoom(), player.viewport_radius(), false)
+        } else if let Some(killer_id) = handle.killed_by {
+            // Spectate the killer
+            if let Some(killer) = players.get(&killer_id) {
+                let (cx, cy) = killer.center_of_mass();
+                (cx, cy, killer.zoom(), killer.viewport_radius(), true)
+            } else {
+                (MAP_W / 2.0, MAP_H / 2.0, 0.5, 1200.0, true)
+            }
+        } else {
+            continue;
+        };
+        let view_r_sq = view_r * view_r;
 
-        let visible: Vec<_> = players.iter()
-            .filter(|(&pid, p)| pid == client_id || {
-                let (dx, dy) = (p.x - cx, p.y - cy);
-                dx * dx + dy * dy < vis_sq
-            }).collect();
+        // Collect visible cells
+        let mut visible_cells: Vec<(u16, f32, f32, f32, u8)> = Vec::new(); // (owner_id, x, y, radius, color)
+        for (&pid, p) in players.iter() {
+            for cell in &p.cells {
+                let dx = cell.x - cam_x;
+                let dy = cell.y - cam_y;
+                if dx * dx + dy * dy < view_r_sq {
+                    visible_cells.push((pid as u16, cell.x, cell.y, cell.radius(), p.color));
+                }
+            }
+        }
 
-        let visible_projs: Vec<_> = projectiles.iter()
-            .filter(|proj| {
-                let (dx, dy) = (proj.x - cx, proj.y - cy);
-                dx * dx + dy * dy < vis_sq
-            }).collect();
+        // Collect own large cells for occlusion (skip small entities behind them)
+        let own_cells: Vec<(f32, f32, f32)> = if let Some(player) = players.get(&client_id) {
+            player.cells.iter()
+                .filter(|c| c.radius() > 30.0)
+                .map(|c| (c.x, c.y, c.radius()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let occluded = |x: f32, y: f32, r: f32| -> bool {
+            own_cells.iter().any(|(cx, cy, cr)| {
+                let dx = x - cx;
+                let dy = y - cy;
+                dx * dx + dy * dy < (cr - r) * (cr - r) && *cr > r * 2.0
+            })
+        };
 
-        let mut snap = Vec::with_capacity(4 + 4 + visible.len() * 23 + 4 + visible_projs.len() * 10 + 1);
+        // Collect visible ejected mass (skip if occluded by own cell)
+        let visible_ejected: Vec<&EjectedMass> = ejected.iter()
+            .filter(|e| {
+                let dx = e.x - cam_x;
+                let dy = e.y - cam_y;
+                dx * dx + dy * dy < view_r_sq && !occluded(e.x, e.y, mass_to_radius(e.mass))
+            })
+            .collect();
+
+        // Collect visible viruses
+        let visible_viruses: Vec<&Virus> = viruses.iter()
+            .filter(|v| {
+                let dx = v.x - cam_x;
+                let dy = v.y - cam_y;
+                dx * dx + dy * dy < view_r_sq
+            })
+            .collect();
+
+        // Build snapshot
+        let mut snap = Vec::with_capacity(256);
+
+        // Header: [u32 tick] [f32 cam_x] [f32 cam_y] [f32 zoom]
         snap.extend_from_slice(&tick.to_le_bytes());
+        snap.extend_from_slice(&cam_x.to_le_bytes());
+        snap.extend_from_slice(&cam_y.to_le_bytes());
+        snap.extend_from_slice(&zoom.to_le_bytes());
 
-        // Players: type 1, 23 bytes per entity
-        snap.push(ENTITY_PLAYER);
-        snap.extend_from_slice(&(visible.len() as u16).to_le_bytes());
-        snap.push(23);
-        for (&pid, p) in &visible {
-            snap.extend_from_slice(&(pid as u16).to_le_bytes());
-            snap.extend_from_slice(&p.x.to_le_bytes());
-            snap.extend_from_slice(&p.y.to_le_bytes());
-            snap.extend_from_slice(&p.fx.to_le_bytes());
-            snap.extend_from_slice(&p.fy.to_le_bytes());
-            snap.push(if p.alive { 1 } else { 0 });
-            snap.extend_from_slice(&p.last_input_seq.to_le_bytes());
+        // Player cells: type 1, 17 bytes each
+        snap.push(ENTITY_PLAYER_CELL);
+        snap.extend_from_slice(&(visible_cells.len() as u16).to_le_bytes());
+        snap.push(17);
+        for (owner, x, y, radius, color) in &visible_cells {
+            snap.extend_from_slice(&owner.to_le_bytes());
+            snap.extend_from_slice(&x.to_le_bytes());
+            snap.extend_from_slice(&y.to_le_bytes());
+            snap.extend_from_slice(&radius.to_le_bytes());
+            snap.push(*color);
         }
 
-        // Projectiles: type 2, 10 bytes per entity
-        snap.push(ENTITY_PROJECTILE);
-        snap.extend_from_slice(&(visible_projs.len() as u16).to_le_bytes());
-        snap.push(10);
-        for proj in &visible_projs {
-            snap.extend_from_slice(&(proj.owner as u16).to_le_bytes());
-            snap.extend_from_slice(&proj.x.to_le_bytes());
-            snap.extend_from_slice(&proj.y.to_le_bytes());
+        // Ejected mass: type 4, 13 bytes each
+        snap.push(ENTITY_EJECTED);
+        snap.extend_from_slice(&(visible_ejected.len() as u16).to_le_bytes());
+        snap.push(13);
+        for ej in &visible_ejected {
+            snap.extend_from_slice(&ej.x.to_le_bytes());
+            snap.extend_from_slice(&ej.y.to_le_bytes());
+            snap.extend_from_slice(&mass_to_radius(ej.mass).to_le_bytes());
+            snap.push(ej.color);
         }
+
+        // Viruses: type 5, 8 bytes each
+        snap.push(ENTITY_VIRUS);
+        snap.extend_from_slice(&(visible_viruses.len() as u16).to_le_bytes());
+        snap.push(8);
+        for v in &visible_viruses {
+            snap.extend_from_slice(&v.x.to_le_bytes());
+            snap.extend_from_slice(&v.y.to_le_bytes());
+        }
+
+        // Leaderboard: type 6, 6 bytes each
+        snap.push(ENTITY_LEADERBOARD);
+        snap.extend_from_slice(&(leaders.len() as u16).to_le_bytes());
+        snap.push(6);
+        for (id, mass) in &leaders {
+            snap.extend_from_slice(&(*id as u16).to_le_bytes());
+            snap.extend_from_slice(&mass.to_le_bytes());
+        }
+
+        // Self-state: type 7, 8 bytes
+        snap.push(ENTITY_SELF_STATE);
+        snap.extend_from_slice(&1u16.to_le_bytes());
+        snap.push(8);
+        snap.extend_from_slice(&(client_id as u16).to_le_bytes());
+        let (input_seq, cell_count) = if let Some(player) = players.get(&client_id) {
+            (player.last_input_seq, player.cells.len() as u16)
+        } else {
+            (0u32, 0u16) // dead — 0 cells signals death to the client
+        };
+        snap.extend_from_slice(&input_seq.to_le_bytes());
+        snap.extend_from_slice(&cell_count.to_le_bytes());
+
+        // Server stats: type 8, 8 bytes
+        let tick_us = room.last_tick_us.load(Ordering::Relaxed);
+        let budget_pct = ((tick_us as u64 * 100) / 50000).min(255) as u8;
+        snap.push(ENTITY_SERVER_STATS);
+        snap.extend_from_slice(&1u16.to_le_bytes());
+        snap.push(8);
+        snap.extend_from_slice(&tick_us.to_le_bytes());
+        snap.extend_from_slice(&(players.len() as u16).to_le_bytes());
+        snap.push(budget_pct);
+        snap.push(process_rss_mb());
 
         snap.push(ENTITY_END);
         let _ = handle.snap_tx.send(snap);
@@ -420,27 +1194,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             interval.tick().await;
             let rooms = tick_rooms.read().unwrap();
             for room in rooms.values() {
+                let start = std::time::Instant::now();
                 tick_room(room);
+                let elapsed_us = start.elapsed().as_micros() as u32;
+                // EWMA smooth: 90% old + 10% new
+                let prev = room.last_tick_us.load(Ordering::Relaxed);
+                let smoothed = if prev == 0 { elapsed_us } else { (prev * 9 + elapsed_us) / 10 };
+                room.last_tick_us.store(smoothed, Ordering::Relaxed);
                 reap_stale_clients(room, &tick_sessions);
-            }
-        }
-    });
-
-    // Periodic state save (every 60 seconds)
-    let save_rooms = Arc::clone(&rooms);
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(60));
-        interval.tick().await; // skip first immediate tick
-        loop {
-            interval.tick().await;
-            let rooms = save_rooms.read().unwrap();
-            for room in rooms.values() {
-                let world = room.world.lock().unwrap();
-                let mut state = load_room_state(&room.name);
-                for p in world.players.values() {
-                    state.scores.insert(p.name.clone(), PlayerScore { kills: p.kills, deaths: p.deaths });
-                }
-                save_room_state(&room.name, &state);
             }
         }
     });
@@ -495,7 +1256,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_identity(identity)
         .build();
     let server = Endpoint::server(config)?;
-    println!("WebTransport on :{wt_port} (20 tick/s)");
+    println!("WebTransport on :{wt_port} (agar.io, 20 tick/s, map {MAP_W}x{MAP_H})");
 
     loop {
         let incoming = server.accept().await;
@@ -520,13 +1281,14 @@ async fn handle_client(
 
     let (mut send, mut recv) = connection.accept_bi().await?;
 
-    // Read room name
+    // Read first line (room join or reconnect), with buffer cap
     let mut buf = vec![0u8; 4096];
     let mut leftover = String::new();
     let room_name = loop {
         match recv.read(&mut buf).await? {
             Some(n) => {
                 leftover.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if leftover.len() > MAX_STREAM_BUFFER { return Ok(()); } // reject oversized
                 if let Some(pos) = leftover.find('\n') {
                     let line = leftover[..pos].to_string();
                     leftover = leftover[pos + 1..].to_string();
@@ -536,9 +1298,7 @@ async fn handle_client(
             None => return Ok(()),
         }
     };
-    // Handle reconnection or new join
-    let room_name = room_name; // first line from client
-    // Resolve join or reconnect (no locks held across await)
+
     let (id, room, player_name, reply) = if let Some(old_token) = room_name.strip_prefix("!reconnect:") {
         let result = {
             let mut sess = sessions.write().unwrap();
@@ -549,19 +1309,32 @@ async fn handle_client(
             } else { None }
         };
         if let Some((old_id, name, rname, tok)) = result {
-            let room = get_or_create_room(&rooms, &rname);
+            let room = match get_or_create_room(&rooms, &rname) {
+                Some(r) => r,
+                None => { send.write_all(b"!error:room_full\n").await?; return Ok(()); }
+            };
             {
                 let (snap_watch_tx, _) = watch::channel(Vec::<u8>::new());
                 let tick_now = room.tick_count.load(Ordering::Relaxed);
                 room.clients.lock().unwrap().insert(old_id, ClientHandle {
                     snap_tx: snap_watch_tx, rewind_ticks: 0.0,
                     last_active_tick: tick_now, dgram_count: 0, rate_window_tick: tick_now,
+                    killed_by: None,
                 });
             }
+            // Reconnection: merge all cells into one
             {
                 let mut world = room.world.lock().unwrap();
-                if !world.players.contains_key(&old_id) {
-                    world.players.insert(old_id, Player::new(name.clone()));
+                if let Some(player) = world.players.get_mut(&old_id) {
+                    if player.cells.len() > 1 {
+                        let (cx, cy) = player.center_of_mass();
+                        let total_mass = player.total_mass();
+                        player.cells.clear();
+                        player.cells.push(Cell::new(cx, cy, total_mass));
+                    }
+                } else {
+                    let color = (old_id % 12) as u8;
+                    world.players.insert(old_id, Player::new(name.clone(), color));
                 }
             }
             println!("Client {old_id} ({name}) reconnected to room '{rname}'");
@@ -576,12 +1349,24 @@ async fn handle_client(
             Some((r, n)) => (r, n.trim()),
             None => (join_data, ""),
         };
+        // Sanitize player name: cap length, strip protocol delimiters
         let player_name: String = if pname.is_empty() {
             format!("Player {id}")
         } else {
-            pname.chars().take(20).collect()
+            pname.chars()
+                .filter(|&c| c != ':' && c != ';' && c != '\n' && c != '\r')
+                .take(MAX_PLAYER_NAME_LEN)
+                .collect()
         };
-        let room = get_or_create_room(&rooms, rname);
+        let rname: String = rname.chars()
+            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+            .take(MAX_ROOM_NAME_LEN)
+            .collect();
+        let rname = if rname.is_empty() { "default".to_string() } else { rname };
+        let room = match get_or_create_room(&rooms, &rname) {
+            Some(r) => r,
+            None => { send.write_all(b"!error:server_full\n").await?; return Ok(()); }
+        };
         let token = hex::encode(&Sha256::digest(
             format!("{id}:{}", std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()).as_bytes()
@@ -591,20 +1376,15 @@ async fn handle_client(
             disconnected_tick: None,
         });
         println!("Client {id} ({player_name}) joined room '{rname}'");
-        let mut p = Player::new(player_name.clone());
-        // Restore scores from persistent state
-        let saved = load_room_state(rname);
-        if let Some(score) = saved.scores.get(&player_name) {
-            p.kills = score.kills;
-            p.deaths = score.deaths;
-        }
-        room.world.lock().unwrap().players.insert(id, p);
+        let color = (id % 12) as u8;
+        room.world.lock().unwrap().players.insert(id, Player::new(player_name.clone(), color));
         {
             let tick_now = room.tick_count.load(Ordering::Relaxed);
             let (snap_watch_tx, _) = watch::channel(Vec::<u8>::new());
             room.clients.lock().unwrap().insert(id, ClientHandle {
                 snap_tx: snap_watch_tx, rewind_ticks: 0.0,
                 last_active_tick: tick_now, dgram_count: 0, rate_window_tick: tick_now,
+                killed_by: None,
             });
         }
         (id, room, player_name, format!("!id:{id}:{token}\n"))
@@ -612,14 +1392,38 @@ async fn handle_client(
 
     send.write_all(reply.as_bytes()).await?;
 
-    // Subscribe to the snapshot watch channel
+    // Send initial pellet data
+    let pellet_data = {
+        let world = room.world.lock().unwrap();
+        let mut s = String::from("!pellets:");
+        for p in &world.pellets {
+            s.push_str(&format!("{}:{:.0}:{:.0}:{};", p.id, p.x, p.y, p.color));
+        }
+        s.push('\n');
+        s
+    };
+    send.write_all(pellet_data.as_bytes()).await?;
+
+    // Send name announcements for all current players
+    let name_msgs = {
+        let world = room.world.lock().unwrap();
+        world.players.iter()
+            .map(|(&pid, p)| format!("!name:{pid}:{}\n", p.name))
+            .collect::<Vec<_>>()
+    };
+    for msg in &name_msgs {
+        send.write_all(msg.as_bytes()).await?;
+    }
+    // Broadcast our name to others
+    let _ = room.event_tx.send((u64::MAX, format!("!name:{id}:{player_name}")));
+
     let snap_watch_rx = room.clients.lock().unwrap().get(&id).unwrap().snap_tx.subscribe();
 
-    // Chat forward
-    let mut chat_rx = room.event_tx.subscribe();
+    // Event forwarder (chat, pellet events, kill feed, name announcements)
+    let mut event_rx = room.event_tx.subscribe();
     tokio::spawn(async move {
         loop {
-            match chat_rx.recv().await {
+            match event_rx.recv().await {
                 Ok((sid, msg)) if sid != id => {
                     if send.write_all(format!("{msg}\n").as_bytes()).await.is_err() { break; }
                 }
@@ -629,7 +1433,7 @@ async fn handle_client(
         }
     });
 
-    // Datagram reader: [u32 latest_seq, u8 count, u32 last_snap_ack, u8 mask × count]
+    // Datagram reader: [u32 latest_seq, u8 count, u32 last_snap_ack, (i8 dir_x, i8 dir_y, u8 actions) × count]
     let conn_r = Arc::clone(&connection);
     let room_r = Arc::clone(&room);
     let dgram_reader = tokio::spawn(async move {
@@ -638,10 +1442,10 @@ async fn handle_client(
                 Ok(dgram) => {
                     if dgram.len() < 9 { continue; }
                     let latest_seq = u32::from_le_bytes([dgram[0], dgram[1], dgram[2], dgram[3]]);
-                    let count = dgram[4] as u32;
+                    let count = (dgram[4] as usize).min(MAX_INPUT_REDUNDANCY);
                     let last_snap = u32::from_le_bytes([dgram[5], dgram[6], dgram[7], dgram[8]]);
 
-                    // Rate limiting: reset window every second (20 ticks), drop excess
+                    // Rate limiting
                     {
                         let mut clients = room_r.clients.lock().unwrap();
                         if let Some(client) = clients.get_mut(&id) {
@@ -651,28 +1455,26 @@ async fn handle_client(
                                 client.rate_window_tick = current_tick;
                             }
                             client.dgram_count += 1;
-                            if client.dgram_count > MAX_DGRAMS_PER_SEC { continue; } // drop
-                            // Update activity + rewind estimate
-                            let raw = (current_tick.saturating_sub(last_snap) as f32).min(HISTORY_LEN as f32);
+                            if client.dgram_count > MAX_DGRAMS_PER_SEC { continue; }
+                            let raw = (current_tick.saturating_sub(last_snap) as f32).min(20.0);
                             client.rewind_ticks = client.rewind_ticks * 0.85 + raw * 0.15;
                             client.last_active_tick = current_tick;
                         }
                     }
 
-                    // Validate and queue inputs
-                    if dgram.len() >= 9 + count as usize && count <= 10 {
+                    // Parse latest input (use last one in redundancy buffer)
+                    if count > 0 && dgram.len() >= 9 + count * 3 {
+                        let last_idx = 9 + (count - 1) * 3;
+                        let dir_x = dgram[last_idx] as i8;
+                        let dir_y = dgram[last_idx + 1] as i8;
+                        let actions = dgram[last_idx + 2];
+
                         let mut world = room_r.world.lock().unwrap();
-                        if let Some(p) = world.players.get_mut(&id) {
-                            let base = p.input_queue.back().map(|(s, _)| *s)
-                                .unwrap_or(p.last_input_seq);
-                            for i in 0..count {
-                                let seq = latest_seq - count + 1 + i;
-                                let mask = dgram[9 + i as usize] & 0x1F; // only bits 0-4 valid
-                                if seq > base {
-                                    p.input_queue.push_back((seq, mask));
-                                }
-                            }
-                            while p.input_queue.len() > 10 { p.input_queue.pop_front(); }
+                        if let Some(player) = world.players.get_mut(&id) {
+                            player.target_x = dir_x as f32 / 127.0;
+                            player.target_y = dir_y as f32 / 127.0;
+                            player.prev_actions = actions;
+                            player.last_input_seq = latest_seq;
                         }
                     }
                 }
@@ -681,7 +1483,7 @@ async fn handle_client(
         }
     });
 
-    // Datagram writer: per-client snapshots via watch channel (#10 prioritization: always latest)
+    // Datagram writer
     let conn_w = Arc::clone(&connection);
     let dgram_writer = tokio::spawn(async move {
         let mut rx = snap_watch_rx;
@@ -694,26 +1496,36 @@ async fn handle_client(
         }
     });
 
-    // Chat read loop
+    // Chat read loop (with buffer cap and rate limiting)
     let chat_tx = room.event_tx.clone();
     let chat_name = player_name.clone();
+    let mut last_chat_tick: u32 = 0;
     loop {
         match recv.read(&mut buf).await? {
             Some(n) => {
                 leftover.push_str(&String::from_utf8_lossy(&buf[..n]));
+                // Cap leftover buffer to prevent memory exhaustion
+                if leftover.len() > MAX_STREAM_BUFFER {
+                    leftover.clear();
+                    continue;
+                }
                 while let Some(pos) = leftover.find('\n') {
                     let msg = leftover[..pos].to_string();
                     leftover = leftover[pos + 1..].to_string();
-                    if !msg.is_empty() {
-                        let _ = chat_tx.send((id, format!("{chat_name}: {msg}")));
-                    }
+                    if msg.is_empty() || msg.starts_with('!') { continue; }
+                    // Rate limit chat messages
+                    let current_tick = room.tick_count.load(Ordering::Relaxed);
+                    if current_tick.saturating_sub(last_chat_tick) < STREAM_MSG_RATE_TICKS { continue; }
+                    last_chat_tick = current_tick;
+                    // Cap message length
+                    let msg: String = msg.chars().take(MAX_CHAT_MSG_LEN).collect();
+                    let _ = chat_tx.send((id, format!("{chat_name}: {msg}")));
                 }
             }
             None => break,
         }
     }
 
-    // Keep player in world for reconnection grace period; remove only the client handle
     room.clients.lock().unwrap().remove(&id);
     {
         let tick = room.tick_count.load(Ordering::Relaxed);

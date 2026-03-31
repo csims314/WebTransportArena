@@ -258,14 +258,28 @@ Game constants in `main.rs` and `index.html` MUST stay in sync:
 
 ## Deployment
 
-### Docker
+### deploy.sh (Production — always use this)
+
+```bash
+./deploy.sh
+```
+
+This is the **only** way to deploy. It builds locally via Docker (cross-compiling for linux/amd64), uploads the binary, and restarts the server. Takes ~45s with warm cache. Do NOT build on the VM — it takes 40+ minutes on the e2-micro.
+
+The script does:
+1. `docker build --platform linux/amd64` — cross-compile for the x86_64 VM
+2. Extract the binary from the Docker image
+3. `gcloud compute scp` the binary to `/tmp` on the VM
+4. Kill the old process (via PID file at `/tmp/wt-server.pid`), swap the binary, start new process
+
+**Requires Docker Desktop running** — if not running, `open -a Docker` and wait ~15s.
+
+### Docker (local testing)
 
 ```bash
 docker build -t webtransport-arena .
 docker run -p 8080:8080 -p 4433:4433/udp webtransport-arena
 ```
-
-Exposes TCP 8080 (HTTPS) and UDP 4433 (QUIC/WebTransport).
 
 ### Google Cloud (Production)
 
@@ -287,32 +301,12 @@ gcloud compute instances list
 
 **Server binary location on VM:** `/home/ubuntu/WebTransportArena/target/release/webtransport-chat`
 
-**Starting/restarting the server:**
-
-```bash
-gcloud compute ssh webtransport-arena --zone=us-central1-a --command="
-  pkill webtransport-chat; sleep 1
-  cd /home/ubuntu/WebTransportArena
-  nohup ./target/release/webtransport-chat > /tmp/wt-server.log 2>&1 &
-  sleep 2 && pgrep -a webtransport && tail -5 /tmp/wt-server.log
-"
-```
+**PID file:** `/tmp/wt-server.pid` (written by `deploy.sh`, used to kill the old process on next deploy)
 
 **Viewing logs:**
 
 ```bash
 gcloud compute ssh webtransport-arena --zone=us-central1-a --command="tail -f /tmp/wt-server.log"
-```
-
-**Deploying a new build:**
-
-```bash
-# Build locally with Docker, then copy binary to VM
-docker build -t webtransport-arena .
-docker create --name tmp webtransport-arena
-docker cp tmp:/usr/local/bin/webtransport-chat ./webtransport-chat
-docker rm tmp
-gcloud compute scp ./webtransport-chat webtransport-arena:/home/ubuntu/WebTransportArena/target/release/webtransport-chat --zone=us-central1-a
 ```
 
 **Firewall rules required:**
@@ -324,10 +318,15 @@ Check/update via:
 gcloud compute firewall-rules list --filter="network=default"
 ```
 
+**Important deployment notes:**
+- Always use `deploy.sh`. Never `cargo build` on the VM (e2-micro takes 40 min).
+- The old PEM cert files (`/tmp/wt-cert.pem`, `/tmp/wt-key.pem`) must be removed before restart (owned by previous process user). `deploy.sh` handles this.
+- Do NOT use `pkill -f webtransport` over SSH — the pattern matches the SSH command itself and kills the session. Use the PID file instead.
+
 ## Conventions
 
 - No frameworks on the client — vanilla JS only
-- Server is a single file; keep it that way unless it exceeds ~600 lines
+- Server is a single file; split into modules (`world.rs`, `protocol.rs`, etc.) if `main.rs` exceeds ~1000 lines
 - `index.html` is embedded at compile time via `include_str!("../index.html")`
 - Chat messages from players are prefixed with `Player N:` on the server side
 - System messages (kills) start with `*` and use sender_id `u64::MAX`
