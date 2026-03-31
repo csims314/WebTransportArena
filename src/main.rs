@@ -48,12 +48,14 @@ struct Player {
     fx: f32, fy: f32,
     alive: bool, respawn: u8,
     last_input_seq: u32,
+    input_queue: VecDeque<(u32, u8)>, // buffered inputs from redundant packets
 }
 
 impl Player {
     fn new() -> Self {
         Self { x: W / 2.0, y: H / 2.0, input: 0, prev_input: 0,
-               fx: 1.0, fy: 0.0, alive: true, respawn: 0, last_input_seq: 0 }
+               fx: 1.0, fy: 0.0, alive: true, respawn: 0, last_input_seq: 0,
+               input_queue: VecDeque::new() }
     }
 }
 
@@ -73,7 +75,7 @@ impl World {
 
 struct ClientHandle {
     snap_tx: watch::Sender<Vec<u8>>,
-    rewind_ticks: u32, // estimated client view delay in ticks
+    rewind_ticks: f32, // EWMA-smoothed estimate of client view delay in ticks
 }
 
 struct Room {
@@ -113,8 +115,12 @@ fn tick_room(room: &Room) {
     let hit_dist_sq = (PLAYER_RADIUS + BULLET_RADIUS).powi(2);
     let mut new_projs = Vec::new();
 
-    // 1. Process inputs
+    // 1. Process inputs (dequeue from redundancy buffer first)
     for (&id, p) in players.iter_mut() {
+        if let Some((seq, mask)) = p.input_queue.pop_front() {
+            p.input = mask;
+            p.last_input_seq = seq;
+        }
         if !p.alive {
             p.respawn = p.respawn.saturating_sub(1);
             if p.respawn == 0 { p.alive = true; p.x = W / 2.0; p.y = H / 2.0; }
@@ -144,19 +150,25 @@ fn tick_room(room: &Room) {
         p.prev_input = p.input;
     }
 
-    // 2. Lag compensation — check new projectiles against historical positions
+    // 2. Lag compensation — check new projectiles against interpolated historical positions
     let clients = room.clients.lock().unwrap();
     let mut lag_hits: Vec<(u64, u64)> = Vec::new(); // (attacker, victim)
     let mut hit_proj_owners = Vec::new();
     for proj in &new_projs {
-        let rewind = clients.get(&proj.owner).map(|c| c.rewind_ticks as usize).unwrap_or(0);
-        if rewind == 0 { continue; }
-        let hist_idx = history.len().saturating_sub(rewind + 1);
-        if let Some(historical) = history.get(hist_idx) {
-            for (&pid, &(hx, hy)) in historical {
+        let rewind = clients.get(&proj.owner).map(|c| c.rewind_ticks).unwrap_or(0.0);
+        if rewind < 0.5 { continue; }
+        // Interpolate between two history entries for sub-tick accuracy
+        let target = (history.len() as f32 - 1.0 - rewind).max(0.0);
+        let idx_a = (target.floor() as usize).min(history.len().saturating_sub(1));
+        let idx_b = (idx_a + 1).min(history.len().saturating_sub(1));
+        let frac = target - target.floor();
+        if let (Some(hist_a), Some(hist_b)) = (history.get(idx_a), history.get(idx_b)) {
+            for (&pid, &(ax, ay)) in hist_a {
                 if pid == proj.owner { continue; }
-                // Only hit if the target is still alive now
                 if !players.get(&pid).map_or(false, |p| p.alive) { continue; }
+                let (bx, by) = hist_b.get(&pid).copied().unwrap_or((ax, ay));
+                let hx = ax + (bx - ax) * frac;
+                let hy = ay + (by - ay) * frac;
                 let (ddx, ddy) = (proj.x - hx, proj.y - hy);
                 if ddx * ddx + ddy * ddy < hit_dist_sq {
                     lag_hits.push((proj.owner, pid));
@@ -381,7 +393,7 @@ async fn handle_client(
 
     // Register client with per-client snapshot channel (watch = always latest, #10 snapshot prioritization)
     let (snap_watch_tx, snap_watch_rx) = watch::channel(Vec::<u8>::new());
-    room.clients.lock().unwrap().insert(id, ClientHandle { snap_tx: snap_watch_tx, rewind_ticks: 0 });
+    room.clients.lock().unwrap().insert(id, ClientHandle { snap_tx: snap_watch_tx, rewind_ticks: 0.0 });
 
     send.write_all(format!("!id:{id}\n").as_bytes()).await?;
 
@@ -399,7 +411,7 @@ async fn handle_client(
         }
     });
 
-    // Datagram reader: 9-byte input [u32 seq, u8 mask, u32 last_snap_seq]
+    // Datagram reader: [u32 latest_seq, u8 count, u32 last_snap_ack, u8 mask × count]
     let conn_r = Arc::clone(&connection);
     let room_r = Arc::clone(&room);
     let dgram_reader = tokio::spawn(async move {
@@ -407,26 +419,33 @@ async fn handle_client(
             match conn_r.receive_datagram().await {
                 Ok(dgram) => {
                     if dgram.len() >= 9 {
-                        let seq = u32::from_le_bytes([dgram[0], dgram[1], dgram[2], dgram[3]]);
-                        let mask = dgram[4];
+                        let latest_seq = u32::from_le_bytes([dgram[0], dgram[1], dgram[2], dgram[3]]);
+                        let count = dgram[4] as u32;
                         let last_snap = u32::from_le_bytes([dgram[5], dgram[6], dgram[7], dgram[8]]);
 
-                        // Update input (reject stale/out-of-order)
-                        {
+                        // Queue redundant inputs (reject already-seen sequences)
+                        if dgram.len() >= 9 + count as usize {
                             let mut world = room_r.world.lock().unwrap();
                             if let Some(p) = world.players.get_mut(&id) {
-                                if seq > p.last_input_seq {
-                                    p.input = mask;
-                                    p.last_input_seq = seq;
+                                let base = p.input_queue.back().map(|(s, _)| *s)
+                                    .unwrap_or(p.last_input_seq);
+                                for i in 0..count {
+                                    let seq = latest_seq - count + 1 + i;
+                                    let mask = dgram[9 + i as usize];
+                                    if seq > base {
+                                        p.input_queue.push_back((seq, mask));
+                                    }
                                 }
+                                while p.input_queue.len() > 10 { p.input_queue.pop_front(); }
                             }
                         }
-                        // Update rewind estimate for lag compensation
+                        // Update rewind estimate for lag compensation (EWMA-smoothed)
                         {
                             let mut clients = room_r.clients.lock().unwrap();
                             if let Some(client) = clients.get_mut(&id) {
                                 let current_tick = room_r.tick_count.load(Ordering::Relaxed);
-                                client.rewind_ticks = current_tick.saturating_sub(last_snap).min(HISTORY_LEN as u32);
+                                let raw = (current_tick.saturating_sub(last_snap) as f32).min(HISTORY_LEN as f32);
+                                client.rewind_ticks = client.rewind_ticks * 0.85 + raw * 0.15;
                             }
                         }
                     }

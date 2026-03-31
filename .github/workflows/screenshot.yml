@@ -1,0 +1,56 @@
+name: Update Screenshot
+
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - 'screenshot.png'
+      - '*.md'
+
+permissions:
+  contents: write
+
+jobs:
+  screenshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build server
+        run: cargo build --release
+
+      - name: Install Playwright
+        run: |
+          npm install playwright
+          npx playwright install --with-deps chromium
+
+      - name: Take screenshot
+        run: |
+          ./target/release/webtransport-chat > /tmp/wt-server.log 2>&1 &
+          sleep 3
+          node scripts/take-screenshot.mjs
+          kill %1 || true
+
+      - name: Commit screenshot if changed
+        run: |
+          if git diff --quiet screenshot.png 2>/dev/null; then
+            echo "Screenshot unchanged"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git add screenshot.png
+            git commit -m "Update screenshot [skip ci]"
+            git push
+          fi

@@ -45,7 +45,9 @@
     const PX_PER_TICK = 10;  // must match server SPEED
     const SPEED_PX_S = 200;  // PX_PER_TICK * 20
     const RADIUS = 8, BULLET_R = 3, CW = 600, CH = 300;
-    const INTERP_DELAY_MS = 100; // render others 2 ticks behind (jitter buffer)
+    const INTERP_DELAY_MIN = 50, INTERP_DELAY_MAX = 200; // adaptive interp bounds (ms)
+    const INPUT_REDUNDANCY = 3;  // send last N inputs per packet to survive packet loss
+    const EXTRAP_MAX_MS = 150;   // max extrapolation beyond latest snapshot (3 ticks)
     const COLORS = ["#e6194b","#3cb44b","#4363d8","#f58231","#911eb4","#42d4f4","#f032e6","#bfef45","#fabed4","#469990","#dcbeff","#9A6324"];
 
     // --- State ---
@@ -54,6 +56,11 @@
     const keys = { w: false, a: false, s: false, d: false, space: false };
     let inputMask = 0, inputSeq = 0, lastSnapSeq = 0, lastFrame = performance.now();
     let dgWriter = null, shootFlash = 0, clientTickHandle = null;
+    let prevPos = { x: 300, y: 150 }, tickTime = performance.now();
+    let correctionX = 0, correctionY = 0;
+    const recentInputs = []; // ring buffer of last N masks for redundant sending
+    const CORRECTION_RATE = 0.15;
+    let lastProcessedTick = 0;
 
     // Rollback: buffer of sent inputs for replay on reconciliation
     const inputBuffer = []; // [{seq, mask}]
@@ -64,6 +71,8 @@
 
     // Connection quality metrics
     let smoothRtt = 0, packetCount = 0, lostPackets = 0;
+    let interpDelay = 100, lastSnapTime = 0, smoothInterval = TICK_MS, smoothJitter = 0;
+    let clockOffset = null; // maps server tick time to client time (EWMA-smoothed)
 
     const canvas = document.getElementById("canvas"), ctx = canvas.getContext("2d");
     const messagesDiv = document.getElementById("messages"), statusDiv = document.getElementById("status");
@@ -99,19 +108,43 @@
     document.addEventListener("keydown", e => handleKey(e, true));
     document.addEventListener("keyup", e => handleKey(e, false));
 
-    // Tick-aligned input sender (20 Hz, matches server tick rate)
+    // Tick-aligned input sender + discrete prediction (20 Hz, matches server tick rate)
     function startClientTick() {
       clientTickHandle = setInterval(() => {
         if (!dgWriter || myId === null) return;
         inputSeq++;
-        const data = new Uint8Array(9);
+        const mask = inputMask; // snapshot once for consistency
+        recentInputs.push(mask);
+        while (recentInputs.length > INPUT_REDUNDANCY) recentInputs.shift();
+        const count = recentInputs.length;
+        const data = new Uint8Array(9 + count);
         const view = new DataView(data.buffer);
-        view.setUint32(0, inputSeq, true);
-        data[4] = inputMask;
-        view.setUint32(5, lastSnapSeq, true); // ack latest snapshot (for RTT + lag comp)
+        view.setUint32(0, inputSeq, true);  // latest seq
+        data[4] = count;                     // number of redundant inputs
+        view.setUint32(5, lastSnapSeq, true);
+        for (let i = 0; i < count; i++) data[9 + i] = recentInputs[i]; // oldest to newest
         dgWriter.write(data).catch(() => {});
-        inputBuffer.push({ seq: inputSeq, mask: inputMask });
+        inputBuffer.push({ seq: inputSeq, mask });
         inputSendTimes.set(inputSeq, performance.now());
+
+        // Local prediction: same discrete step as server (PX_PER_TICK per tick)
+        prevPos.x = myPos.x; prevPos.y = myPos.y;
+        tickTime = performance.now();
+        if (myAlive) {
+          let dx = 0, dy = 0;
+          if (mask & 1) dy -= 1;
+          if (mask & 2) dx -= 1;
+          if (mask & 4) dy += 1;
+          if (mask & 8) dx += 1;
+          if (dx || dy) {
+            const len = Math.sqrt(dx*dx + dy*dy);
+            dx /= len; dy /= len;
+            myFacing.x = dx; myFacing.y = dy;
+            myPos.x = clamp(myPos.x + dx * PX_PER_TICK, RADIUS, CW - RADIUS);
+            myPos.y = clamp(myPos.y + dy * PX_PER_TICK, RADIUS, CH - RADIUS);
+          }
+        }
+
         // Cap buffer size
         while (inputBuffer.length > 200) inputBuffer.shift();
         for (const [s] of inputSendTimes) { if (s < inputSeq - 200) inputSendTimes.delete(s); }
@@ -136,6 +169,16 @@
           y = clamp(y + dy/len * PX_PER_TICK, RADIUS, CH - RADIUS);
         }
       }
+      // Smooth small corrections; snap large ones (teleport/respawn)
+      const errX = x - myPos.x, errY = y - myPos.y;
+      if (errX * errX + errY * errY > 900) {
+        correctionX = 0; correctionY = 0;
+        prevPos.x = x; prevPos.y = y; // snap prevPos too on teleport
+      } else {
+        correctionX += errX; correctionY += errY;
+      }
+      // Only update myPos (lerp target) — don't touch prevPos/tickTime
+      // which are driven by startClientTick on a steady 50ms cadence
       myPos.x = x; myPos.y = y;
     }
 
@@ -171,11 +214,15 @@
       const snap = parseSnapshot(raw);
       const now = performance.now();
 
+      // Reject out-of-order or duplicate snapshots
+      if (snap.tick <= lastProcessedTick) return;
+
       // Track packet loss from tick sequence gaps
-      if (lastSnapSeq > 0 && snap.tick > lastSnapSeq + 1) {
-        lostPackets += snap.tick - lastSnapSeq - 1;
+      if (lastProcessedTick > 0 && snap.tick > lastProcessedTick + 1) {
+        lostPackets += snap.tick - lastProcessedTick - 1;
       }
       packetCount++;
+      lastProcessedTick = snap.tick;
       lastSnapSeq = snap.tick;
 
       // Reconcile self immediately (not delayed)
@@ -188,15 +235,31 @@
         if (sendTime) smoothRtt = smoothRtt * 0.9 + (now - sendTime) * 0.1;
       }
 
-      // Push to interpolation buffer (for delayed rendering of others + jitter absorption)
-      interpBuffer.push({ time: now, ...snap });
+      // Adapt interpolation delay based on snapshot arrival jitter
+      if (lastSnapTime > 0) {
+        const interval = now - lastSnapTime;
+        const jitter = Math.abs(interval - smoothInterval);
+        smoothInterval = smoothInterval * 0.9 + interval * 0.1;
+        smoothJitter = smoothJitter * 0.9 + jitter * 0.1;
+        interpDelay = clamp(smoothInterval + 2 * smoothJitter, INTERP_DELAY_MIN, INTERP_DELAY_MAX);
+      }
+      lastSnapTime = now;
+
+      // Clock sync: estimate when server produced this tick in client time
+      // Server ticks are perfectly regular, so corrected timestamps remove arrival jitter
+      const measuredOffset = now - smoothRtt / 2 - snap.tick * TICK_MS;
+      clockOffset = clockOffset === null ? measuredOffset : clockOffset * 0.95 + measuredOffset * 0.05;
+      const serverTime = clockOffset + snap.tick * TICK_MS;
+
+      // Push with server-corrected timestamp (jitter-free interpolation)
+      interpBuffer.push({ time: serverTime, ...snap });
       while (interpBuffer.length > 30) interpBuffer.shift();
     }
 
-    // --- Interpolation (render others from buffered past state) ---
+    // --- Interpolation + extrapolation (render others from buffered past state) ---
     function getInterpState(now) {
-      const renderTime = now - INTERP_DELAY_MS;
-      // Find two snapshots bracketing renderTime
+      const renderTime = now - interpDelay;
+      // Find two snapshots bracketing renderTime (normal interpolation)
       for (let i = interpBuffer.length - 2; i >= 0; i--) {
         if (interpBuffer[i].time <= renderTime && interpBuffer[i+1].time > renderTime) {
           const a = interpBuffer[i], b = interpBuffer[i+1];
@@ -204,7 +267,17 @@
           return { a, b, t };
         }
       }
-      // Fallback: latest snapshot
+      // Extrapolate: renderTime is past the latest snapshot — project forward using velocity
+      if (interpBuffer.length >= 2) {
+        const a = interpBuffer[interpBuffer.length - 2];
+        const b = interpBuffer[interpBuffer.length - 1];
+        const dt = b.time - a.time;
+        if (dt > 0) {
+          const t = clamp((renderTime - a.time) / dt, 1, 1 + EXTRAP_MAX_MS / dt);
+          return { a, b, t };
+        }
+      }
+      // Fallback: single snapshot, no velocity info
       if (interpBuffer.length > 0) {
         const latest = interpBuffer[interpBuffer.length - 1];
         return { a: latest, b: latest, t: 1 };
@@ -230,11 +303,12 @@
     function drawHUD() {
       const loss = packetCount > 0 ? (lostPackets / (packetCount + lostPackets) * 100) : 0;
       ctx.fillStyle = "rgba(0,0,0,0.6)";
-      ctx.fillRect(CW - 130, 2, 128, 52);
+      ctx.fillRect(CW - 130, 2, 128, 64);
       ctx.fillStyle = "#0f0"; ctx.font = "11px monospace"; ctx.textAlign = "right";
       ctx.fillText(`RTT: ${Math.round(smoothRtt)}ms`, CW - 8, 16);
       ctx.fillText(`Loss: ${loss.toFixed(1)}%`, CW - 8, 30);
-      ctx.fillText(`Buffer: ${interpBuffer.length}`, CW - 8, 44);
+      ctx.fillText(`Interp: ${Math.round(interpDelay)}ms`, CW - 8, 44);
+      ctx.fillText(`Buffer: ${interpBuffer.length}`, CW - 8, 58);
     }
 
     function render() {
@@ -243,19 +317,22 @@
       lastFrame = now;
       ctx.clearRect(0, 0, CW, CH);
 
-      // Self: client-side prediction (continuous for smooth feel)
+      // Self: update facing direction only (prediction is tick-aligned in startClientTick)
       if (myId !== null && myAlive) {
         let dx = 0, dy = 0;
         if (keys.w) dy -= 1; if (keys.a) dx -= 1;
         if (keys.s) dy += 1; if (keys.d) dx += 1;
         if (dx || dy) {
           const len = Math.sqrt(dx*dx + dy*dy);
-          dx /= len; dy /= len;
-          myFacing.x = dx; myFacing.y = dy;
-          myPos.x = clamp(myPos.x + dx * SPEED_PX_S * dt, RADIUS, CW - RADIUS);
-          myPos.y = clamp(myPos.y + dy * SPEED_PX_S * dt, RADIUS, CH - RADIUS);
+          myFacing.x = dx / len; myFacing.y = dy / len;
         }
       }
+
+      // Decay reconciliation correction offset
+      correctionX *= (1 - CORRECTION_RATE);
+      correctionY *= (1 - CORRECTION_RATE);
+      if (Math.abs(correctionX) < 0.5) correctionX = 0;
+      if (Math.abs(correctionY) < 0.5) correctionY = 0;
 
       // Others: interpolated from buffer (delayed by INTERP_DELAY_MS for jitter absorption)
       const interp = getInterpState(now);
@@ -274,19 +351,39 @@
           if (a.players.some(p => p.id === pb.id)) continue;
           drawPlayer(pb.id, pb.x, pb.y, pb.fx, pb.fy, pb.alive);
         }
-        // Projectiles from later snapshot (no interp needed — they move fast)
-        for (const proj of b.projs) {
-          ctx.beginPath(); ctx.arc(proj.x, proj.y, BULLET_R, 0, Math.PI * 2);
-          ctx.fillStyle = colorForId(proj.owner); ctx.fill();
+        // Projectiles: interpolate by matching owner + nearest position across snapshots
+        const usedA = new Set();
+        for (const pb of b.projs) {
+          let bestIdx = -1, bestDist = 1600; // 40px² max match distance (~2 ticks of travel)
+          for (let i = 0; i < a.projs.length; i++) {
+            if (usedA.has(i) || a.projs[i].owner !== pb.owner) continue;
+            const ddx = pb.x - a.projs[i].x, ddy = pb.y - a.projs[i].y;
+            const d = ddx*ddx + ddy*ddy;
+            if (d < bestDist) { bestDist = d; bestIdx = i; }
+          }
+          let px, py;
+          if (bestIdx >= 0) {
+            usedA.add(bestIdx);
+            px = lerp(a.projs[bestIdx].x, pb.x, t);
+            py = lerp(a.projs[bestIdx].y, pb.y, t);
+          } else {
+            px = pb.x; py = pb.y;
+          }
+          ctx.beginPath(); ctx.arc(px, py, BULLET_R, 0, Math.PI * 2);
+          ctx.fillStyle = colorForId(pb.owner); ctx.fill();
         }
       }
 
-      // Draw self on top
+      // Draw self on top (visually interpolated between ticks, with correction smoothing)
       if (myId !== null) {
-        drawPlayer(myId, myPos.x, myPos.y, myFacing.x, myFacing.y, myAlive);
+        const elapsed = now - tickTime;
+        const t = clamp(elapsed / TICK_MS, 0, 1);
+        const dispX = lerp(prevPos.x, myPos.x, t) - correctionX;
+        const dispY = lerp(prevPos.y, myPos.y, t) - correctionY;
+        drawPlayer(myId, dispX, dispY, myFacing.x, myFacing.y, myAlive);
         if (shootFlash > 0) {
           ctx.beginPath();
-          ctx.arc(myPos.x + myFacing.x*14, myPos.y + myFacing.y*14, 5, 0, Math.PI*2);
+          ctx.arc(dispX + myFacing.x*14, dispY + myFacing.y*14, 5, 0, Math.PI*2);
           ctx.fillStyle = `rgba(255,255,100,${shootFlash/6})`; ctx.fill();
           shootFlash--;
         }
