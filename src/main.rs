@@ -2,6 +2,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+use serde::{Deserialize, Serialize};
 
 use axum::{response::Html, routing::get, Router};
 use sha2::{Digest, Sha256};
@@ -39,6 +40,13 @@ const H: f32 = 300.0;
 const RESPAWN_TICKS: u8 = 40;
 const HISTORY_LEN: usize = 20; // 1 second of history for lag compensation
 const VISIBILITY_RADIUS: f32 = 1000.0; // covers full map; reduce for larger maps
+const CLIENT_TIMEOUT_TICKS: u32 = 200; // 10 seconds of no datagrams → disconnect
+const RECONNECT_GRACE_TICKS: u32 = 600; // 30 seconds to reconnect before player is removed
+
+// Entity type tags for extensible snapshot format
+const ENTITY_END: u8 = 0;
+const ENTITY_PLAYER: u8 = 1;     // 23 bytes per entity
+const ENTITY_PROJECTILE: u8 = 2; // 10 bytes per entity
 
 // --- Data structures ---
 
@@ -49,15 +57,27 @@ struct Player {
     alive: bool, respawn: u8,
     last_input_seq: u32,
     input_queue: VecDeque<(u32, u8)>, // buffered inputs from redundant packets
+    name: String,
+    kills: u32,
+    deaths: u32,
 }
 
 impl Player {
-    fn new() -> Self {
+    fn new(name: String) -> Self {
         Self { x: W / 2.0, y: H / 2.0, input: 0, prev_input: 0,
                fx: 1.0, fy: 0.0, alive: true, respawn: 0, last_input_seq: 0,
-               input_queue: VecDeque::new() }
+               input_queue: VecDeque::new(), name, kills: 0, deaths: 0 }
     }
 }
+
+struct Session {
+    id: u64,
+    name: String,
+    room_name: String,
+    disconnected_tick: Option<u32>, // Some(tick) if disconnected, None if connected
+}
+
+type Sessions = Arc<RwLock<HashMap<String, Session>>>;
 
 struct Projectile { x: f32, y: f32, dx: f32, dy: f32, owner: u64, ttl: u8 }
 
@@ -73,35 +93,124 @@ impl World {
     }
 }
 
+const MAX_DGRAMS_PER_SEC: u32 = 60; // 3x tick rate — allows bursts but blocks floods
+
 struct ClientHandle {
     snap_tx: watch::Sender<Vec<u8>>,
     rewind_ticks: f32, // EWMA-smoothed estimate of client view delay in ticks
+    last_active_tick: u32, // tick of last received datagram (for timeout)
+    dgram_count: u32,      // datagrams received in current rate window
+    rate_window_tick: u32, // tick at which the current rate window started
 }
 
 struct Room {
+    name: String,
     world: Mutex<World>,
     clients: Mutex<HashMap<u64, ClientHandle>>,
-    chat_tx: broadcast::Sender<(u64, String)>,
+    event_tx: broadcast::Sender<(u64, String)>,
     tick_count: AtomicU32,
 }
 
 impl Room {
-    fn new() -> Self {
-        let (chat_tx, _) = broadcast::channel(256);
+    fn new(name: &str) -> Self {
+        let (event_tx, _) = broadcast::channel(256);
         Self {
+            name: name.to_string(),
             world: Mutex::new(World::new()),
             clients: Mutex::new(HashMap::new()),
-            chat_tx, tick_count: AtomicU32::new(0),
+            event_tx, tick_count: AtomicU32::new(0),
         }
     }
 }
 
 type Rooms = Arc<RwLock<HashMap<String, Arc<Room>>>>;
 
+// --- Persistence ---
+
+const STATE_DIR: &str = "state";
+
+#[derive(Serialize, Deserialize, Default)]
+struct RoomState {
+    scores: HashMap<String, PlayerScore>, // keyed by player name
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct PlayerScore {
+    kills: u32,
+    deaths: u32,
+}
+
+fn load_room_state(room_name: &str) -> RoomState {
+    let path = std::path::Path::new(STATE_DIR).join(format!("{room_name}.json"));
+    std::fs::read_to_string(&path).ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_room_state(room_name: &str, state: &RoomState) {
+    let _ = std::fs::create_dir_all(STATE_DIR);
+    let path = std::path::Path::new(STATE_DIR).join(format!("{room_name}.json"));
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+fn reap_stale_clients(room: &Room, sessions: &Sessions) {
+    let tick = room.tick_count.load(Ordering::Relaxed);
+
+    // 1. Disconnect clients with no recent datagrams
+    let stale: Vec<u64> = {
+        let clients = room.clients.lock().unwrap();
+        clients.iter()
+            .filter(|(_, c)| tick.saturating_sub(c.last_active_tick) > CLIENT_TIMEOUT_TICKS)
+            .map(|(&id, _)| id)
+            .collect()
+    };
+    if !stale.is_empty() {
+        let world = room.world.lock().unwrap();
+        let mut clients = room.clients.lock().unwrap();
+        for &id in &stale {
+            if clients.get(&id).map_or(false, |c| tick.saturating_sub(c.last_active_tick) > CLIENT_TIMEOUT_TICKS) {
+                let name = world.players.get(&id).map(|p| p.name.as_str()).unwrap_or("?");
+                println!("Client {id} ({name}) timed out (grace period started)");
+                clients.remove(&id);
+                // Mark session as disconnected (player stays in world for grace period)
+                let mut sess = sessions.write().unwrap();
+                for s in sess.values_mut() {
+                    if s.id == id && s.disconnected_tick.is_none() {
+                        s.disconnected_tick = Some(tick);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Remove players whose grace period has expired (no reconnection)
+    let expired: Vec<(u64, String)> = {
+        let sess = sessions.read().unwrap();
+        sess.values()
+            .filter(|s| s.disconnected_tick
+                .map_or(false, |dt| tick.saturating_sub(dt) > RECONNECT_GRACE_TICKS))
+            .map(|s| (s.id, s.name.clone()))
+            .collect()
+    };
+    if !expired.is_empty() {
+        let mut world = room.world.lock().unwrap();
+        let mut sess = sessions.write().unwrap();
+        for (id, name) in &expired {
+            if world.players.remove(id).is_some() {
+                let _ = room.event_tx.send((u64::MAX, format!("!event:leave:{name}")));
+                println!("Client {id} ({name}) grace period expired, removed");
+            }
+            sess.retain(|_, s| s.id != *id);
+        }
+    }
+}
+
 fn get_or_create_room(rooms: &Rooms, name: &str) -> Arc<Room> {
     if let Some(room) = rooms.read().unwrap().get(name) { return Arc::clone(room); }
     rooms.write().unwrap().entry(name.to_string())
-        .or_insert_with(|| Arc::new(Room::new())).clone()
+        .or_insert_with(|| Arc::new(Room::new(name))).clone()
 }
 
 // --- Simulation ---
@@ -181,13 +290,15 @@ fn tick_room(room: &Room) {
     drop(clients);
 
     for &(attacker, victim) in &lag_hits {
+        let aname = players.get(&attacker).map(|p| p.name.clone()).unwrap_or_default();
+        let vname = players.get(&victim).map(|p| p.name.clone()).unwrap_or_default();
         if let Some(p) = players.get_mut(&victim) {
             if p.alive {
-                p.alive = false; p.respawn = RESPAWN_TICKS;
-                let _ = room.chat_tx.send((u64::MAX,
-                    format!("* Player {attacker} eliminated Player {victim}")));
+                p.alive = false; p.respawn = RESPAWN_TICKS; p.deaths += 1;
+                let _ = room.event_tx.send((u64::MAX, format!("!event:kill:{aname}:{vname}")));
             }
         }
+        if let Some(p) = players.get_mut(&attacker) { p.kills += 1; }
     }
     // Remove projectiles that scored lag comp hits, add the rest
     new_projs.retain(|proj| !hit_proj_owners.contains(&proj.owner));
@@ -201,6 +312,7 @@ fn tick_room(room: &Room) {
 
     // 4. Normal collisions
     let mut dead = Vec::new();
+    let mut kill_msgs: Vec<(u64, u64)> = Vec::new(); // (attacker_id, victim_id)
     for (i, proj) in projectiles.iter().enumerate() {
         if proj.ttl == 0 || proj.x < 0.0 || proj.x > W || proj.y < 0.0 || proj.y > H {
             dead.push(i); continue;
@@ -209,10 +321,9 @@ fn tick_room(room: &Room) {
             if pid != proj.owner && player.alive {
                 let (ddx, ddy) = (proj.x - player.x, proj.y - player.y);
                 if ddx * ddx + ddy * ddy < hit_dist_sq {
-                    player.alive = false; player.respawn = RESPAWN_TICKS;
+                    player.alive = false; player.respawn = RESPAWN_TICKS; player.deaths += 1;
                     dead.push(i);
-                    let _ = room.chat_tx.send((u64::MAX,
-                        format!("* Player {} eliminated Player {pid}", proj.owner)));
+                    kill_msgs.push((proj.owner, pid));
                     break;
                 }
             }
@@ -220,6 +331,12 @@ fn tick_room(room: &Room) {
     }
     dead.sort_unstable(); dead.dedup();
     for i in dead.into_iter().rev() { projectiles.swap_remove(i); }
+    for (attacker, victim) in kill_msgs {
+        if let Some(p) = players.get_mut(&attacker) { p.kills += 1; }
+        let aname = players.get(&attacker).map(|p| p.name.as_str()).unwrap_or("?");
+        let vname = players.get(&victim).map(|p| p.name.as_str()).unwrap_or("?");
+        let _ = room.event_tx.send((u64::MAX, format!("!event:kill:{aname}:{vname}")));
+    }
 
     // 5. Push position history (for lag compensation)
     let positions: HashMap<u64, (f32, f32)> = players.iter()
@@ -227,16 +344,14 @@ fn tick_room(room: &Room) {
     history.push_back(positions);
     while history.len() > HISTORY_LEN { history.pop_front(); }
 
-    // 6. Build per-client snapshots with interest management and send via watch channels
-    //    Snapshot: [u32 tick] [u16 player_count] [per player 23B: u16 id, f32 x/y/fx/fy, u8 flags, u32 last_input_seq]
-    //              [u16 proj_count] [per proj 10B: u16 owner, f32 x/y]
+    // 6. Build per-client snapshots with tagged entity format
+    //    [u32 tick] [u8 type, u16 count, u8 per_entity_bytes, data...]... [u8 0 = end]
     let clients = room.clients.lock().unwrap();
     let vis_sq = VISIBILITY_RADIUS * VISIBILITY_RADIUS;
 
     for (&client_id, handle) in clients.iter() {
         let (cx, cy) = players.get(&client_id).map(|p| (p.x, p.y)).unwrap_or((W / 2.0, H / 2.0));
 
-        // Filter players by visibility
         let visible: Vec<_> = players.iter()
             .filter(|(&pid, p)| pid == client_id || {
                 let (dx, dy) = (p.x - cx, p.y - cy);
@@ -249,9 +364,13 @@ fn tick_room(room: &Room) {
                 dx * dx + dy * dy < vis_sq
             }).collect();
 
-        let mut snap = Vec::with_capacity(6 + visible.len() * 23 + visible_projs.len() * 10);
+        let mut snap = Vec::with_capacity(4 + 4 + visible.len() * 23 + 4 + visible_projs.len() * 10 + 1);
         snap.extend_from_slice(&tick.to_le_bytes());
+
+        // Players: type 1, 23 bytes per entity
+        snap.push(ENTITY_PLAYER);
         snap.extend_from_slice(&(visible.len() as u16).to_le_bytes());
+        snap.push(23);
         for (&pid, p) in &visible {
             snap.extend_from_slice(&(pid as u16).to_le_bytes());
             snap.extend_from_slice(&p.x.to_le_bytes());
@@ -261,12 +380,18 @@ fn tick_room(room: &Room) {
             snap.push(if p.alive { 1 } else { 0 });
             snap.extend_from_slice(&p.last_input_seq.to_le_bytes());
         }
+
+        // Projectiles: type 2, 10 bytes per entity
+        snap.push(ENTITY_PROJECTILE);
         snap.extend_from_slice(&(visible_projs.len() as u16).to_le_bytes());
+        snap.push(10);
         for proj in &visible_projs {
             snap.extend_from_slice(&(proj.owner as u16).to_le_bytes());
             snap.extend_from_slice(&proj.x.to_le_bytes());
             snap.extend_from_slice(&proj.y.to_le_bytes());
         }
+
+        snap.push(ENTITY_END);
         let _ = handle.snap_tx.send(snap);
     }
 }
@@ -285,14 +410,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cert_hash = hex::encode(Sha256::digest(identity.certificate_chain().as_slice()[0].der()));
 
     let rooms: Rooms = Arc::new(RwLock::new(HashMap::new()));
+    let sessions: Sessions = Arc::new(RwLock::new(HashMap::new()));
 
     let tick_rooms = Arc::clone(&rooms);
+    let tick_sessions = Arc::clone(&sessions);
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(TICK_MS));
         loop {
             interval.tick().await;
             let rooms = tick_rooms.read().unwrap();
-            for room in rooms.values() { tick_room(room); }
+            for room in rooms.values() {
+                tick_room(room);
+                reap_stale_clients(room, &tick_sessions);
+            }
+        }
+    });
+
+    // Periodic state save (every 60 seconds)
+    let save_rooms = Arc::clone(&rooms);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        interval.tick().await; // skip first immediate tick
+        loop {
+            interval.tick().await;
+            let rooms = save_rooms.read().unwrap();
+            for room in rooms.values() {
+                let world = room.world.lock().unwrap();
+                let mut state = load_room_state(&room.name);
+                for p in world.players.values() {
+                    state.scores.insert(p.name.clone(), PlayerScore { kills: p.kills, deaths: p.deaths });
+                }
+                save_room_state(&room.name, &state);
+            }
         }
     });
 
@@ -351,8 +500,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         let incoming = server.accept().await;
         let rooms = Arc::clone(&rooms);
+        let sessions = Arc::clone(&sessions);
         tokio::spawn(async move {
-            if let Err(e) = handle_client(incoming, rooms).await {
+            if let Err(e) = handle_client(incoming, rooms, sessions).await {
                 eprintln!("Client error: {e}");
             }
         });
@@ -362,6 +512,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn handle_client(
     incoming: wtransport::endpoint::IncomingSession,
     rooms: Rooms,
+    sessions: Sessions,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let request = incoming.await?;
     let connection = Arc::new(request.accept().await?);
@@ -385,20 +536,87 @@ async fn handle_client(
             None => return Ok(()),
         }
     };
-    let room_name = room_name.strip_prefix("!room:").unwrap_or("default");
-    let room = get_or_create_room(&rooms, room_name);
+    // Handle reconnection or new join
+    let room_name = room_name; // first line from client
+    // Resolve join or reconnect (no locks held across await)
+    let (id, room, player_name, reply) = if let Some(old_token) = room_name.strip_prefix("!reconnect:") {
+        let result = {
+            let mut sess = sessions.write().unwrap();
+            if let Some(session) = sess.get_mut(old_token) {
+                let old_id = session.id;
+                session.disconnected_tick = None;
+                Some((old_id, session.name.clone(), session.room_name.clone(), old_token.to_string()))
+            } else { None }
+        };
+        if let Some((old_id, name, rname, tok)) = result {
+            let room = get_or_create_room(&rooms, &rname);
+            {
+                let (snap_watch_tx, _) = watch::channel(Vec::<u8>::new());
+                let tick_now = room.tick_count.load(Ordering::Relaxed);
+                room.clients.lock().unwrap().insert(old_id, ClientHandle {
+                    snap_tx: snap_watch_tx, rewind_ticks: 0.0,
+                    last_active_tick: tick_now, dgram_count: 0, rate_window_tick: tick_now,
+                });
+            }
+            {
+                let mut world = room.world.lock().unwrap();
+                if !world.players.contains_key(&old_id) {
+                    world.players.insert(old_id, Player::new(name.clone()));
+                }
+            }
+            println!("Client {old_id} ({name}) reconnected to room '{rname}'");
+            (old_id, room, name, format!("!id:{old_id}:{tok}\n"))
+        } else {
+            send.write_all(b"!error:invalid_token\n").await?;
+            return Ok(());
+        }
+    } else {
+        let join_data = room_name.strip_prefix("!room:").unwrap_or("default");
+        let (rname, pname) = match join_data.split_once(':') {
+            Some((r, n)) => (r, n.trim()),
+            None => (join_data, ""),
+        };
+        let player_name: String = if pname.is_empty() {
+            format!("Player {id}")
+        } else {
+            pname.chars().take(20).collect()
+        };
+        let room = get_or_create_room(&rooms, rname);
+        let token = hex::encode(&Sha256::digest(
+            format!("{id}:{}", std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()).as_bytes()
+        )[..16]);
+        sessions.write().unwrap().insert(token.clone(), Session {
+            id, name: player_name.clone(), room_name: rname.to_string(),
+            disconnected_tick: None,
+        });
+        println!("Client {id} ({player_name}) joined room '{rname}'");
+        let mut p = Player::new(player_name.clone());
+        // Restore scores from persistent state
+        let saved = load_room_state(rname);
+        if let Some(score) = saved.scores.get(&player_name) {
+            p.kills = score.kills;
+            p.deaths = score.deaths;
+        }
+        room.world.lock().unwrap().players.insert(id, p);
+        {
+            let tick_now = room.tick_count.load(Ordering::Relaxed);
+            let (snap_watch_tx, _) = watch::channel(Vec::<u8>::new());
+            room.clients.lock().unwrap().insert(id, ClientHandle {
+                snap_tx: snap_watch_tx, rewind_ticks: 0.0,
+                last_active_tick: tick_now, dgram_count: 0, rate_window_tick: tick_now,
+            });
+        }
+        (id, room, player_name, format!("!id:{id}:{token}\n"))
+    };
 
-    println!("Client {id} joined room '{room_name}'");
-    room.world.lock().unwrap().players.insert(id, Player::new());
+    send.write_all(reply.as_bytes()).await?;
 
-    // Register client with per-client snapshot channel (watch = always latest, #10 snapshot prioritization)
-    let (snap_watch_tx, snap_watch_rx) = watch::channel(Vec::<u8>::new());
-    room.clients.lock().unwrap().insert(id, ClientHandle { snap_tx: snap_watch_tx, rewind_ticks: 0.0 });
-
-    send.write_all(format!("!id:{id}\n").as_bytes()).await?;
+    // Subscribe to the snapshot watch channel
+    let snap_watch_rx = room.clients.lock().unwrap().get(&id).unwrap().snap_tx.subscribe();
 
     // Chat forward
-    let mut chat_rx = room.chat_tx.subscribe();
+    let mut chat_rx = room.event_tx.subscribe();
     tokio::spawn(async move {
         loop {
             match chat_rx.recv().await {
@@ -418,35 +636,43 @@ async fn handle_client(
         loop {
             match conn_r.receive_datagram().await {
                 Ok(dgram) => {
-                    if dgram.len() >= 9 {
-                        let latest_seq = u32::from_le_bytes([dgram[0], dgram[1], dgram[2], dgram[3]]);
-                        let count = dgram[4] as u32;
-                        let last_snap = u32::from_le_bytes([dgram[5], dgram[6], dgram[7], dgram[8]]);
+                    if dgram.len() < 9 { continue; }
+                    let latest_seq = u32::from_le_bytes([dgram[0], dgram[1], dgram[2], dgram[3]]);
+                    let count = dgram[4] as u32;
+                    let last_snap = u32::from_le_bytes([dgram[5], dgram[6], dgram[7], dgram[8]]);
 
-                        // Queue redundant inputs (reject already-seen sequences)
-                        if dgram.len() >= 9 + count as usize {
-                            let mut world = room_r.world.lock().unwrap();
-                            if let Some(p) = world.players.get_mut(&id) {
-                                let base = p.input_queue.back().map(|(s, _)| *s)
-                                    .unwrap_or(p.last_input_seq);
-                                for i in 0..count {
-                                    let seq = latest_seq - count + 1 + i;
-                                    let mask = dgram[9 + i as usize];
-                                    if seq > base {
-                                        p.input_queue.push_back((seq, mask));
-                                    }
-                                }
-                                while p.input_queue.len() > 10 { p.input_queue.pop_front(); }
+                    // Rate limiting: reset window every second (20 ticks), drop excess
+                    {
+                        let mut clients = room_r.clients.lock().unwrap();
+                        if let Some(client) = clients.get_mut(&id) {
+                            let current_tick = room_r.tick_count.load(Ordering::Relaxed);
+                            if current_tick.saturating_sub(client.rate_window_tick) >= 20 {
+                                client.dgram_count = 0;
+                                client.rate_window_tick = current_tick;
                             }
+                            client.dgram_count += 1;
+                            if client.dgram_count > MAX_DGRAMS_PER_SEC { continue; } // drop
+                            // Update activity + rewind estimate
+                            let raw = (current_tick.saturating_sub(last_snap) as f32).min(HISTORY_LEN as f32);
+                            client.rewind_ticks = client.rewind_ticks * 0.85 + raw * 0.15;
+                            client.last_active_tick = current_tick;
                         }
-                        // Update rewind estimate for lag compensation (EWMA-smoothed)
-                        {
-                            let mut clients = room_r.clients.lock().unwrap();
-                            if let Some(client) = clients.get_mut(&id) {
-                                let current_tick = room_r.tick_count.load(Ordering::Relaxed);
-                                let raw = (current_tick.saturating_sub(last_snap) as f32).min(HISTORY_LEN as f32);
-                                client.rewind_ticks = client.rewind_ticks * 0.85 + raw * 0.15;
+                    }
+
+                    // Validate and queue inputs
+                    if dgram.len() >= 9 + count as usize && count <= 10 {
+                        let mut world = room_r.world.lock().unwrap();
+                        if let Some(p) = world.players.get_mut(&id) {
+                            let base = p.input_queue.back().map(|(s, _)| *s)
+                                .unwrap_or(p.last_input_seq);
+                            for i in 0..count {
+                                let seq = latest_seq - count + 1 + i;
+                                let mask = dgram[9 + i as usize] & 0x1F; // only bits 0-4 valid
+                                if seq > base {
+                                    p.input_queue.push_back((seq, mask));
+                                }
                             }
+                            while p.input_queue.len() > 10 { p.input_queue.pop_front(); }
                         }
                     }
                 }
@@ -469,7 +695,8 @@ async fn handle_client(
     });
 
     // Chat read loop
-    let chat_tx = room.chat_tx.clone();
+    let chat_tx = room.event_tx.clone();
+    let chat_name = player_name.clone();
     loop {
         match recv.read(&mut buf).await? {
             Some(n) => {
@@ -478,7 +705,7 @@ async fn handle_client(
                     let msg = leftover[..pos].to_string();
                     leftover = leftover[pos + 1..].to_string();
                     if !msg.is_empty() {
-                        let _ = chat_tx.send((id, format!("Player {id}: {msg}")));
+                        let _ = chat_tx.send((id, format!("{chat_name}: {msg}")));
                     }
                 }
             }
@@ -486,10 +713,17 @@ async fn handle_client(
         }
     }
 
-    room.world.lock().unwrap().players.remove(&id);
+    // Keep player in world for reconnection grace period; remove only the client handle
     room.clients.lock().unwrap().remove(&id);
+    {
+        let tick = room.tick_count.load(Ordering::Relaxed);
+        let mut sess = sessions.write().unwrap();
+        for s in sess.values_mut() {
+            if s.id == id { s.disconnected_tick = Some(tick); }
+        }
+    }
     dgram_reader.abort();
     dgram_writer.abort();
-    println!("Client {id} disconnected");
+    println!("Client {id} ({player_name}) disconnected (grace period active)");
     Ok(())
 }

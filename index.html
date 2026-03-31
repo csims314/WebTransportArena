@@ -25,6 +25,7 @@
   <div id="lobby">
     <h1>WebTransport Arena</h1>
     <p>WASD to move, Space to shoot, Enter to chat</p>
+    <input id="nameInput" placeholder="Your name" autocomplete="off">
     <input id="roomInput" placeholder="Room name" value="default">
     <button id="joinBtn">Join</button>
   </div>
@@ -51,7 +52,7 @@
     const COLORS = ["#e6194b","#3cb44b","#4363d8","#f58231","#911eb4","#42d4f4","#f032e6","#bfef45","#fabed4","#469990","#dcbeff","#9A6324"];
 
     // --- State ---
-    let myId = null, myAlive = true;
+    let myId = null, myAlive = true, myName = "", sessionToken = null;
     let myPos = { x: 300, y: 150 }, myFacing = { x: 1, y: 0 };
     const keys = { w: false, a: false, s: false, d: false, space: false };
     let inputMask = 0, inputSeq = 0, lastSnapSeq = 0, lastFrame = performance.now();
@@ -182,30 +183,39 @@
       myPos.x = x; myPos.y = y;
     }
 
-    // --- Snapshot parser (binary) ---
+    // --- Snapshot parser (tagged entity format) ---
+    const ENTITY_PLAYER = 1, ENTITY_PROJECTILE = 2;
     function parseSnapshot(raw) {
       const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
       let off = 0;
       const tick = view.getUint32(off, true); off += 4;
-      const playerCount = view.getUint16(off, true); off += 2;
-      const players = [];
-      for (let i = 0; i < playerCount; i++) {
-        const id = view.getUint16(off, true); off += 2;
-        const x = view.getFloat32(off, true); off += 4;
-        const y = view.getFloat32(off, true); off += 4;
-        const fx = view.getFloat32(off, true); off += 4;
-        const fy = view.getFloat32(off, true); off += 4;
-        const alive = view.getUint8(off) === 1; off += 1;
-        const lastInputSeq = view.getUint32(off, true); off += 4;
-        players.push({ id, x, y, fx, fy, alive, lastInputSeq });
-      }
-      const projCount = view.getUint16(off, true); off += 2;
-      const projs = [];
-      for (let i = 0; i < projCount; i++) {
-        const owner = view.getUint16(off, true); off += 2;
-        const x = view.getFloat32(off, true); off += 4;
-        const y = view.getFloat32(off, true); off += 4;
-        projs.push({ owner, x, y });
+      const players = [], projs = [];
+      while (off < raw.byteLength) {
+        const etype = view.getUint8(off); off += 1;
+        if (etype === 0) break; // end marker
+        const count = view.getUint16(off, true); off += 2;
+        const perEntity = view.getUint8(off); off += 1;
+        if (etype === ENTITY_PLAYER) {
+          for (let i = 0; i < count; i++) {
+            const id = view.getUint16(off, true); off += 2;
+            const x = view.getFloat32(off, true); off += 4;
+            const y = view.getFloat32(off, true); off += 4;
+            const fx = view.getFloat32(off, true); off += 4;
+            const fy = view.getFloat32(off, true); off += 4;
+            const alive = view.getUint8(off) === 1; off += 1;
+            const lastInputSeq = view.getUint32(off, true); off += 4;
+            players.push({ id, x, y, fx, fy, alive, lastInputSeq });
+          }
+        } else if (etype === ENTITY_PROJECTILE) {
+          for (let i = 0; i < count; i++) {
+            const owner = view.getUint16(off, true); off += 2;
+            const x = view.getFloat32(off, true); off += 4;
+            const y = view.getFloat32(off, true); off += 4;
+            projs.push({ owner, x, y });
+          }
+        } else {
+          off += count * perEntity; // skip unknown entity types
+        }
       }
       return { tick, players, projs };
     }
@@ -390,6 +400,15 @@
       }
 
       drawHUD();
+
+      // Connection loss detection
+      if (myId !== null && lastSnapTime > 0 && now - lastSnapTime > 5000) {
+        ctx.fillStyle = "rgba(0,0,0,0.5)";
+        ctx.fillRect(0, CH / 2 - 16, CW, 32);
+        ctx.fillStyle = "#f44"; ctx.font = "bold 16px sans-serif"; ctx.textAlign = "center";
+        ctx.fillText("Connection lost", CW / 2, CH / 2 + 6);
+      }
+
       requestAnimationFrame(render);
     }
     requestAnimationFrame(render);
@@ -406,61 +425,99 @@
       } catch (e) { /* closed */ }
     }
 
-    async function main(roomName) {
-      try {
-        const wtHost = location.hostname;
-        const wtPort = 4433;
-        const wtUrl = `https://${wtHost}:${wtPort}/`;
-        const wtOpts = {};
-        if (certHashHex) {
-          wtOpts.serverCertificateHashes = [{ algorithm: "sha-256", value: hexToBytes(certHashHex).buffer }];
-        }
-        const transport = new WebTransport(wtUrl, wtOpts);
-        await transport.ready;
-        statusDiv.textContent = "Connected";
+    let chatFormBound = false;
+    async function connect(roomName) {
+      const wtHost = location.hostname;
+      const wtPort = 4433;
+      const wtUrl = `https://${wtHost}:${wtPort}/`;
+      const wtOpts = {};
+      if (certHashHex) {
+        wtOpts.serverCertificateHashes = [{ algorithm: "sha-256", value: hexToBytes(certHashHex).buffer }];
+      }
+      const transport = new WebTransport(wtUrl, wtOpts);
+      await transport.ready;
+      statusDiv.textContent = "Connected";
 
-        readDatagrams(transport);
-        dgWriter = transport.datagrams.writable.getWriter();
-        startClientTick();
+      readDatagrams(transport);
+      dgWriter = transport.datagrams.writable.getWriter();
+      startClientTick();
 
-        const stream = await transport.createBidirectionalStream();
-        const writer = stream.writable.getWriter();
-        const reader = stream.readable.getReader();
-        await writer.write(new TextEncoder().encode("!room:" + roomName + "\n"));
+      const stream = await transport.createBidirectionalStream();
+      const writer = stream.writable.getWriter();
+      const reader = stream.readable.getReader();
 
+      // Reconnect with token if available, otherwise fresh join
+      if (sessionToken) {
+        await writer.write(new TextEncoder().encode("!reconnect:" + sessionToken + "\n"));
+      } else {
+        await writer.write(new TextEncoder().encode("!room:" + roomName + ":" + myName + "\n"));
+      }
+
+      if (!chatFormBound) {
+        chatFormBound = true;
         document.getElementById("chatForm").addEventListener("submit", async (e) => {
           e.preventDefault();
           const input = document.getElementById("chatInput");
           const msg = input.value.trim();
           if (!msg) return;
           addMessage("You: " + msg, "me");
-          await writer.write(new TextEncoder().encode(msg + "\n"));
+          try { await writer.write(new TextEncoder().encode(msg + "\n")); } catch {}
           input.value = ""; canvas.focus();
         });
+      }
 
-        const decoder = new TextDecoder();
-        let buffer = "";
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n"); buffer = lines.pop();
-          for (const line of lines) {
-            if (line.startsWith("!id:")) {
-              myId = parseInt(line.slice(4), 10);
-              statusDiv.textContent = "Room: " + roomName + " | ID: " + myId;
-            } else if (line.startsWith("*")) { addMessage(line, "system"); }
-            else if (line) { addMessage(line, "other"); }
-          }
+      const decoder = new TextDecoder();
+      let buffer = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n"); buffer = lines.pop();
+        for (const line of lines) {
+          if (line.startsWith("!id:")) {
+            const parts = line.slice(4).split(":");
+            myId = parseInt(parts[0], 10);
+            sessionToken = parts[1] || null;
+            statusDiv.textContent = myName + " | Room: " + roomName + " | ID: " + myId;
+          } else if (line.startsWith("!error:")) {
+            sessionToken = null; // token invalid, will do fresh join on retry
+          } else if (line.startsWith("!event:")) {
+            const parts = line.slice(7).split(":");
+            const type = parts[0];
+            if (type === "kill") addMessage(`* ${parts[1]} eliminated ${parts[2]}`, "system");
+            else if (type === "leave") addMessage(`* ${parts[1]} left the game`, "system");
+            else addMessage(line, "system"); // unknown event, show raw
+          } else if (line.startsWith("*")) { addMessage(line, "system"); }
+          else if (line) { addMessage(line, "other"); }
         }
-        statusDiv.textContent = "Disconnected";
-      } catch (e) { statusDiv.textContent = "Error: " + e.message; }
-      finally { if (clientTickHandle) clearInterval(clientTickHandle); }
+      }
+    }
+
+    async function main(roomName) {
+      const MAX_RETRIES = 10;
+      let retries = 0;
+      while (retries < MAX_RETRIES) {
+        try {
+          await connect(roomName);
+        } catch (e) {
+          // Connection failed or dropped
+        } finally {
+          if (clientTickHandle) { clearInterval(clientTickHandle); clientTickHandle = null; }
+          dgWriter = null;
+        }
+        retries++;
+        const delay = Math.min(1000 * retries, 5000);
+        statusDiv.textContent = `Reconnecting in ${delay/1000}s...`;
+        addMessage("* Connection lost, reconnecting...", "system");
+        await new Promise(r => setTimeout(r, delay));
+      }
+      statusDiv.textContent = "Disconnected (max retries reached)";
     }
 
     // --- Lobby ---
     document.getElementById("joinBtn").addEventListener("click", () => {
       const room = document.getElementById("roomInput").value.trim() || "default";
+      myName = document.getElementById("nameInput").value.trim() || "Player";
       document.getElementById("lobby").style.display = "none";
       document.getElementById("game").style.display = "block";
       canvas.focus(); main(room);
