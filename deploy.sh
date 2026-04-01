@@ -29,15 +29,11 @@ echo "  $(( $(date +%s) - T ))s"
 
 echo "=== 4/4 Swap + restart ==="
 T=$(date +%s)
-# Kill old process (if PID file exists)
 gcloud compute ssh ${VM} --zone=${ZONE} --project=${PROJECT} --command="
   if [ -f /tmp/wt-server.pid ]; then
     sudo kill \$(cat /tmp/wt-server.pid) 2>/dev/null
     sleep 2
   fi
-" 2>/dev/null || true
-# Deploy new binary and start
-gcloud compute ssh ${VM} --zone=${ZONE} --project=${PROJECT} --command="
   sudo rm -f ${REMOTE_BIN} /tmp/wt-cert.pem /tmp/wt-key.pem
   sudo cp /tmp/webtransport-chat ${REMOTE_BIN}
   sudo chmod +x ${REMOTE_BIN}
