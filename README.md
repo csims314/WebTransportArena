@@ -29,7 +29,7 @@ cargo run
   - **Coward** -- survival-focused edge-hugger, rarely engages
 - Bots spawn at varied sizes (mass 10--500) for a more natural-feeling lobby
 - Random spawn positions across the 5000x5000 map
-- Death spectating -- briefly follow your killer's camera before the death screen
+- Death spectating -- camera follows your killer for 3 seconds before the death screen appears
 
 **Networking**
 - Authoritative server at 20 Hz tick rate
@@ -60,6 +60,7 @@ All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame
 - Network stats: FPS, RTT, packet loss %, interpolation delay
 - Server performance: tick duration, peak tick time, budget %, cell/ejected counts, memory, player count
 - Lobby screen with name and room selection
+- Dark theme toggle (persists via localStorage), applies to lobby, game background, and grid
 - Wobble/jelly cell physics for visual flair
 
 **Debug Dashboard**

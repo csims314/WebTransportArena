@@ -51,9 +51,17 @@ These are the most common mistakes when implementing this project. Read carefull
 
 17. **Bot personality is assigned at spawn using weighted random, NOT uniform.** The distribution is: 35% Grazer (0), 15% Hunter (1), 35% Opportunist (2), 15% Coward (3). Using `rand_f32()` thresholds: `< 0.35` = Grazer, `< 0.50` = Hunter, `< 0.85` = Opportunist, else Coward.
 
-18. **The client movement smoothing system has three independent layers that ALL must be present.** Removing any single layer noticeably degrades visual smoothness. See the dedicated "Client Movement Smoothing System" section for full details. This is the most important visual system in the client.
+18. **`onSnapshot` must guard self-state processing with `myId !== null`.** Without this, stale snapshots from a closing connection can set `alive = false` and trigger the death screen during the new game session, before the fresh connection assigns a new ID.
 
-19. **`moveCellsToTarget` accepts an optional `scale` parameter for fractional-tick prediction.** When called from `render()` at 60fps, pass `dt / TICK_MS` as scale. When called for input replay during reconciliation, omit the parameter (defaults to 1.0 for a full tick). The 20Hz `setInterval` only sends datagrams -- it does NOT run prediction.
+19. **The spectate timer must be checked in `render()`, not in `onSnapshot()`.** Checking in onSnapshot couples the timing to network tick rate (20Hz), causing inconsistent spectate durations. The render loop checks `!alive && deathTime > 0 && now - deathTime > SPECTATE_DURATION` per-frame for precise timing.
+
+20. **`resetGameState()` must set `myId = null` and `sessionToken = null`.** This prevents the old connection's snapshots from being processed while the new connection is being established.
+
+21. **Dark mode uses the same `darkMode` variable for both lobby CSS and canvas rendering.** The `body.dark` class controls lobby appearance (CSS), while the `darkMode` JS variable is read directly in `drawGrid()`, `drawMapBorder()`, and `render()` clear color. Both must be updated together.
+
+22. **The client movement smoothing system has three independent layers that ALL must be present.** Removing any single layer noticeably degrades visual smoothness. See the dedicated "Client Movement Smoothing System" section for full details. This is the most important visual system in the client.
+
+23. **`moveCellsToTarget` accepts an optional `scale` parameter for fractional-tick prediction.** When called from `render()` at 60fps, pass `dt / TICK_MS` as scale. When called for input replay during reconciliation, omit the parameter (defaults to 1.0 for a full tick). The 20Hz `setInterval` only sends datagrams -- it does NOT run prediction.
 
 ---
 
@@ -70,8 +78,8 @@ This PRD documents the **complete current implementation** and serves as a bluep
 ```
 Cargo.toml          # Binary name: webtransport-chat
 Cargo.lock          # Pinned dependency versions
-src/main.rs         # Entire server: game loop, networking, room management, debug dashboard (~1934 lines)
-index.html          # Entire client: rendering, prediction, interpolation, input, UI (~1201 lines, inline JS)
+src/main.rs         # Entire server: game loop, networking, room management, debug dashboard (~1939 lines)
+index.html          # Entire client: rendering, prediction, interpolation, input, UI (~1265 lines, inline JS)
 Dockerfile          # Multi-stage build: rust:1.94-slim builder -> debian:bookworm-slim runtime
 deploy.sh           # Production deploy script (Docker cross-compile + upload to GCE VM)
 README.md           # User-facing readme
@@ -505,14 +513,17 @@ Sessions are stored in `Sessions = Arc<RwLock<HashMap<String, Session>>>` keyed 
 
 ```rust
 struct ClientHandle {
-    snap_tx: watch::Sender<Vec<u8>>,  // snapshot delivery channel
-    rewind_ticks: f32,                 // smoothed RTT estimate in ticks
-    last_active_tick: u32,             // for timeout detection
-    dgram_count: u32,                  // rate limiter counter
-    rate_window_tick: u32,             // start of current rate window
-    killed_by: Option<u64>,            // killer player ID (for spectate camera)
+    snap_tx: watch::Sender<Vec<u8>>,      // snapshot delivery channel
+    rewind_ticks: f32,                     // smoothed RTT estimate in ticks
+    last_active_tick: u32,                 // for timeout detection
+    dgram_count: u32,                      // rate limiter counter
+    rate_window_tick: u32,                 // start of current rate window
+    killed_by: Option<u64>,                // killer player ID (for spectate camera)
+    spectate_pos: Option<(f32, f32, f32)>, // (x, y, zoom) last known killer position
 }
 ```
+
+The `spectate_pos` field caches the killer's last known camera position. It is updated every tick during snapshot building (via `clients.iter_mut()`) when the killer is still alive. If the killer subsequently dies or disconnects, `spectate_pos` retains the last known position so the dead player's camera doesn't jump to map center.
 
 #### Room
 
@@ -771,9 +782,15 @@ Sort all players by total mass descending, keep top 10.
 
 #### Step 15: Build Per-Client Snapshots
 
+Uses `clients.iter_mut()` (mutable iteration) because the loop updates `spectate_pos` on each client handle.
+
 For each connected client, build a binary snapshot (reusing a single `Vec<u8>` buffer):
 
-1. Determine camera position: own player's center of mass, or killer's view if dead.
+1. Determine camera position (priority order):
+   a. **Alive player**: own center of mass, own zoom, own viewport radius.
+   b. **Dead with killer alive**: killer's center of mass and zoom. **Updates `handle.spectate_pos = Some((cx, cy, zoom))`** to cache the position.
+   c. **Dead with killer gone but cached position**: uses `spectate_pos` values. Viewport computed as `(1200.0 / sz).max(600.0)`.
+   d. **Dead with no killer info**: map center `(MAP_W/2, MAP_H/2)`, zoom `0.5`, viewport `1200.0`.
 2. Compute viewport radius for visibility culling.
 3. Collect visible entities:
    - **Player cells**: within `viewport_radius_sq` of camera.
@@ -781,7 +798,7 @@ For each connected client, build a binary snapshot (reusing a single `Vec<u8>` b
    - **Viruses**: within viewport.
 4. Serialize into the entity-type-length-value binary format (see Network Protocol section).
 5. Include leaderboard entries (only when recomputed, every 5 ticks).
-6. Include self-state (always, 1 entry).
+6. Include self-state (always, 1 entry). When dead, `cell_count = 0` signals death to client.
 7. Include server stats (every 10 ticks, `tick % 10 == 0`).
 8. Send via `watch::Sender` -- always-latest semantics.
 
@@ -917,6 +934,14 @@ The axum server has three routes:
 <canvas id="canvas">          <!-- Full-screen game canvas -->
 <div id="status">              <!-- Connection status overlay (bottom center) -->
 <div id="lobby">               <!-- Pre-game lobby (name/room input, Play button) -->
+  <div class="theme-toggle">   <!--   Dark mode toggle (top-right of lobby) -->
+  <h1>Agar.io</h1>
+  <p>Move with mouse | Space to split | W to eject mass</p>
+  <input id="nameInput">       <!--   Player name -->
+  <input id="roomInput">       <!--   Room name -->
+  <button id="joinBtn">Play</button>
+  <p class="hint">             <!--   Keyboard hints -->
+</div>
 <div id="death">               <!-- Death screen (score, peak, Play Again button) -->
 <script>                        <!-- All game logic, inline -->
 ```
@@ -925,10 +950,44 @@ The axum server has three routes:
 
 - Full-screen canvas with no margin/padding.
 - Background: `#111` for body.
-- Lobby: centered flexbox, white background (`#f2fbf2`), green buttons (`#4CAF50`).
+- Lobby: centered flexbox, light background (`#f2fbf2`), green buttons (`#4CAF50`).
 - Death screen: centered flexbox, semi-transparent black overlay (`rgba(0,0,0,0.6)`), white text.
 - Status bar: fixed bottom center, semi-transparent black.
 - Meta viewport tag for mobile: `width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no`.
+
+#### Dark Theme
+
+A toggle switch in the top-right corner of the lobby lets users switch between light and dark themes. State persists via `localStorage.getItem("darkMode")` / `localStorage.setItem("darkMode", darkMode)`.
+
+Dark theme CSS rules (applied via `body.dark` class):
+- Lobby background: `#1a1a2e` (instead of `#f2fbf2`)
+- Lobby title: `#e0e0e0` (instead of `#333`)
+- Lobby subtitle: `#999` (instead of `#666`)
+- Input fields: `background: #2a2a3e`, `border-color: #444`, `color: #e0e0e0`, placeholder `#777`
+- Hints: `#777`, kbd background `#333`, border `#555`, text `#aaa`
+- Theme toggle label: `#999`
+
+The dark theme also affects in-game rendering:
+- Canvas clear color: `#1a1a2e` (dark) vs `#f2fbf2` (light)
+- Grid lines: `#2a2a40` (dark) vs `#c8c8c8` (light)
+- Map border stroke: `#555` (dark) vs `#333333` (light)
+
+Toggle implementation:
+```javascript
+let darkMode = localStorage.getItem("darkMode") === "true";
+function applyTheme() {
+    document.body.classList.toggle("dark", darkMode);
+    document.getElementById("themeToggle").classList.toggle("on", darkMode);
+}
+function toggleTheme() {
+    darkMode = !darkMode;
+    localStorage.setItem("darkMode", darkMode);
+    applyTheme();
+}
+applyTheme();
+```
+
+The toggle switch is a styled `.theme-toggle` div with a `.track` and `.thumb` child. The `.on` class slides the thumb right and changes the track to green (`#4CAF50`).
 
 ### State Variables
 
@@ -1063,14 +1122,14 @@ Returns: `{tick, camX, camY, zoom, cells, ejected, viruses, leaders, self_state}
 #### onSnapshot(raw)
 
 1. **Skip stale**: ignore if `snap.tick <= lastProcessedTick`.
-2. **Update visual targets for other players' cells**:
+2. **Update visual targets for other players' cells** (skips cells owned by `myId`):
    - New cells: snap to position immediately.
    - Existing cells: update `tx, ty, tr` (smoothing happens in render loop).
    - Remove cells not seen for 500ms.
 3. **Track packet loss**: if `tick > lastProcessedTick + 1`, count the gap as lost packets.
 4. **Update camera targets** from snapshot (`camX`, `camY`, `zoom`).
 5. **Update leaderboard** if new leaders present.
-6. **Self-state reconciliation** (see dedicated section below).
+6. **Self-state reconciliation** -- **guarded by `myId !== null`**: this prevents processing stale snapshots during the window between `resetGameState()` (which sets `myId = null`) and receiving a new `!id:` message on the fresh connection. Without this guard, a snapshot from the dying connection could set `alive = false` and trigger the death screen on the new game session.
 7. **RTT measurement**: `smoothRtt = smoothRtt * 0.9 + (now - inputSendTimes[confirmed]) * 0.1`.
 8. **Adaptive interpolation delay**:
    ```javascript
@@ -1257,9 +1316,9 @@ const zoomAlpha = 1 - Math.pow(0.5, dt / 80);                     // 80ms halfli
 
 #### Draw Order
 
-1. **Clear**: fill with `#f2fbf2` (light green).
-2. **Grid** (screen space): lines every `GRID_SPACING` (40) game units, computed from visible range. Color `#c8c8c8`. Line coordinates are snapped with `| 0` and offset by `+ 0.5` for crisp 1px lines.
-3. **Map border** (own transform): `strokeRect(0, 0, MAP_W, MAP_H)`, color `#333333`, lineWidth 8. Uses pixel-snapped camera transform.
+1. **Clear**: fill with `darkMode ? "#1a1a2e" : "#f2fbf2"`.
+2. **Grid** (screen space): lines every `GRID_SPACING` (40) game units, computed from visible range. Color `darkMode ? "#2a2a40" : "#c8c8c8"`. Line coordinates are snapped with `| 0` and offset by `+ 0.5` for crisp 1px lines.
+3. **Map border** (own transform): `strokeRect(0, 0, MAP_W, MAP_H)`, color `darkMode ? "#555" : "#333333"`, lineWidth 8. Uses pixel-snapped camera transform.
 4. **Pellets** (screen space, manually transformed): draw from `pellets` Map. Each is a circle at radius `5 * zoom`. Skip if off-screen or `sr < 0.5`. Color from `PELLET_COLORS[color % 8]`.
 5. **World transform**: `translate(canvas.width/2, canvas.height/2), scale(zoom), translate(-Math.round(camX * zoom) / zoom, -Math.round(camY * zoom) / zoom)`.
 6. **Ejected mass** (from latest snapshot): semi-transparent (`globalAlpha = 0.8`), colored circles.
@@ -1274,6 +1333,7 @@ const zoomAlpha = 1 - Math.pow(0.5, dt / 80);                     // 80ms halfli
 9. **Own cells**: drawn at display position (predicted + error). Sorted by radius ascending. Bodies drawn first, then names in a second pass.
 10. **Restore transform**.
 11. **HUD elements** (screen space): kill feed, leaderboard, minimap, score, HUD stats, touch buttons.
+12. **Spectate timer check**: `if (!alive && deathTime > 0 && now - deathTime > SPECTATE_DURATION)` -- shows death screen and clears `deathTime`. This runs per-frame in render(), not in onSnapshot().
 
 #### Cell Drawing (drawCell)
 
@@ -1323,7 +1383,7 @@ Bottom center. Bold 20px text "Score: {mass}" with black outline and white fill.
 
 #### HUD Stats
 
-Bottom-left corner, 190x118px semi-transparent box showing:
+Bottom-left corner, 190x132px semi-transparent box showing:
 - Line 1: `FPS: {fps} | RTT: {rtt}ms`
 - Line 2: `Loss: {loss}% | Interp: {delay}ms`
 - Line 3: `Tick: {ms}ms ({budget}%)` -- color-coded: green < 50%, yellow < 80%, red > 80%
@@ -1333,7 +1393,9 @@ Bottom-left corner, 190x118px semi-transparent box showing:
 
 Memory is displayed as MB if > 1024 KB, otherwise KB.
 
-All text is 11px monospace, green `#0f0` by default.
+- Line 7: `[Debug Dashboard]` -- clickable link (blue `#4af`), opens `/debug` in new tab
+
+All text is 11px monospace, green `#0f0` by default. The debug dashboard link has a click handler on the canvas that checks coordinates within the HUD region.
 
 #### Touch Buttons
 
@@ -1343,13 +1405,37 @@ Only shown on touch devices (`'ontouchstart' in window`). Two 40px-radius semi-t
 
 ### Death/Respawn Flow
 
-1. When server sends `cellCount === 0` in self-state, client sets `alive = false`, records `deathTime`.
-2. Camera follows killer's view (server sends killer's camera position in snapshot).
-3. After `SPECTATE_DURATION` (3000ms), death screen shows with score and peak mass.
-4. "Play Again" button:
-   - Clears all state (alive, peakMass, lastMass, myCells, inputBuffer, interpBuffer, clockOffset, sessionToken).
-   - Closes existing transport connection.
-   - The reconnect loop in `main()` starts a fresh connection.
+1. When server sends `cellCount === 0` in self-state AND `myId !== null` (the guard prevents processing before ID assignment), client sets `alive = false`, clears `myCells`, cleans up wobble phases, and records `deathTime = performance.now()`.
+2. Camera follows killer's view -- the server sends the killer's camera position (or cached `spectate_pos`) in the snapshot header fields `camX`, `camY`, `zoom`.
+3. **Spectate timer is checked in `render()`, not in `onSnapshot()`**: per-frame, the render loop checks `if (!alive && deathTime > 0 && now - deathTime > SPECTATE_DURATION)`. This decouples the death screen timing from network tick rate, ensuring consistent 3-second spectate regardless of snapshot arrival timing.
+4. After `SPECTATE_DURATION` (3000ms), `showDeath()` displays the death screen with score and peak mass, and sets `deathTime = 0` to prevent re-triggering.
+5. "Play Again" button calls `resetGameState()` which performs a full state reset:
+   ```javascript
+   function resetGameState() {
+       alive = true;
+       peakMass = 0;
+       lastMass = 0;
+       deathTime = 0;
+       myCells = [];
+       myId = null;          // critical: prevents onSnapshot from processing stale data
+       selfState = null;
+       inputBuffer.length = 0;
+       inputSeq = 0;
+       lastProcessedTick = 0;
+       lastSnapTick = 0;
+       sessionToken = null;
+       interpBuffer.length = 0;
+       clockOffset = null;
+       smoothRtt = 0;
+       lastSnapTime = 0;
+       cellVisuals.clear();
+       wobblePhases.clear();
+       inputSendTimes.clear();
+   }
+   ```
+   Then closes the existing transport connection. The reconnect loop in `main()` starts a fresh connection.
+
+**Important**: Setting `myId = null` in `resetGameState()` is what triggers the guard in `onSnapshot()` (`if (snap.self_state && myId !== null)`). Without this guard, stale snapshots from the closing connection could corrupt the new game's state before the fresh connection assigns a new ID.
 
 ### Connection and Reconnection
 
@@ -1895,7 +1981,13 @@ This gives basis points (0.01%) of the 50ms tick budget. Displayed on client as 
 
 ### Camera Position for Dead Players
 
-When a player is dead and has `killed_by` set, the snapshot camera follows the killer. If the killer is also dead/gone, falls back to map center with zoom 0.5 and viewport radius 1200.
+When a player is dead and has `killed_by` set, the snapshot building logic determines the camera position in this priority order:
+
+1. **Killer alive**: use killer's center of mass and zoom. Cache this as `handle.spectate_pos = Some((cx, cy, zoom))`.
+2. **Killer dead/disconnected but `spectate_pos` cached**: use the cached position. This prevents the camera from jumping to map center when the killer dies.
+3. **No killer info at all**: fall back to map center `(MAP_W / 2.0, MAP_H / 2.0)` with zoom `0.5` and viewport radius `1200.0`.
+
+The `spectate_pos` field is `Option<(f32, f32, f32)>` representing `(x, y, zoom)`. It is initialized to `None` when a ClientHandle is created, and is only written during snapshot building (step 15) via `clients.iter_mut()`.
 
 ### Reconnection: Cell Merging
 
