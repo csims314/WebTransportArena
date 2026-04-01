@@ -58,17 +58,17 @@ const EJECT_DECEL_TICKS: u32 = 20;
 const EJECT_COOLDOWN_TICKS: u8 = 5;
 
 const MIN_MASS_SPLIT: f32 = 35.0;
-const SPLIT_BOOST: f32 = 12.0;
-const SPLIT_DECEL_TICKS: u32 = 15;
-const MERGE_BASE_TICKS: u32 = 600;
-const MERGE_MASS_FACTOR: f32 = 0.02;
+const SPLIT_LAUNCH_SPEED: f32 = 16.0;  // initial speed of launched cell (units/tick)
+const SPLIT_LAUNCH_TICKS: u32 = 12;    // ticks to decelerate launch to zero
+const MERGE_DELAY_TICKS: u32 = 600;    // ticks before cells can merge (30s)
+const CURSOR_DISTANCE: f32 = 200.0;    // virtual cursor distance from center of mass
 
-const DECAY_THRESHOLD: f32 = 50.0;
-const DECAY_RATE: f32 = 0.002;
+const DECAY_THRESHOLD: f32 = 200.0;
+const DECAY_RATE: f32 = 0.0002;
 
 // Snapshot entity type tags
 const ENTITY_END: u8 = 0;
-const ENTITY_PLAYER_CELL: u8 = 1;  // 17 bytes: [u16 owner, f32 x, f32 y, f32 radius, u8 color]
+const ENTITY_PLAYER_CELL: u8 = 1;  // 19 bytes: [u16 owner, u16 cell_id, f32 x, f32 y, f32 radius, u8 color]
 const ENTITY_EJECTED: u8 = 4;      // 13 bytes: [f32 x, f32 y, f32 radius, u8 color]
 const ENTITY_VIRUS: u8 = 5;        // 8 bytes: [f32 x, f32 y]
 const ENTITY_LEADERBOARD: u8 = 6;  // 6 bytes: [u16 id, f32 mass]
@@ -126,19 +126,26 @@ fn speed_for_mass(mass: f32) -> f32 {
     BASE_SPEED * mass.powf(SPEED_EXPONENT)
 }
 
+static NEXT_CELL_ID: AtomicU64 = AtomicU64::new(0);
+
 struct Cell {
+    id: u16,
     x: f32,
     y: f32,
     mass: f32,
-    vx: f32,
-    vy: f32,
-    boost_ticks: u32,
-    merge_cooldown: u32,
+    // Launch state: when a cell is split off, it travels in a fixed direction
+    // for launch_ticks, then moves normally. During launch, it ignores player input.
+    launch_dx: f32,
+    launch_dy: f32,
+    launch_ticks: u32,
+    // Merge: cells can only merge after this countdown reaches 0
+    merge_timer: u32,
 }
 
 impl Cell {
     fn new(x: f32, y: f32, mass: f32) -> Self {
-        Self { x, y, mass, vx: 0.0, vy: 0.0, boost_ticks: 0, merge_cooldown: 0 }
+        let id = (NEXT_CELL_ID.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
+        Self { id, x, y, mass, launch_dx: 0.0, launch_dy: 0.0, launch_ticks: 0, merge_timer: 0 }
     }
     fn radius(&self) -> f32 { mass_to_radius(self.mass) }
 }
@@ -156,6 +163,7 @@ struct Player {
     wander_ticks: u32,
     wander_dx: f32,
     wander_dy: f32,
+    ai_cooldown: u8,  // ticks until next AI re-evaluation (holds direction between evals)
 }
 
 impl Player {
@@ -167,7 +175,7 @@ impl Player {
             target_x: 0.0, target_y: 0.0,
             last_input_seq: 0, prev_actions: 0,
             name, color, eject_cooldown: 0,
-            is_bot: false, wander_ticks: 0, wander_dx: 0.0, wander_dy: 0.0,
+            is_bot: false, wander_ticks: 0, wander_dx: 0.0, wander_dy: 0.0, ai_cooldown: 0,
         }
     }
 
@@ -447,66 +455,62 @@ fn tick_room(room: &Room) {
         let ty = player.target_y;
         let actions = player.prev_actions;
 
-        // Move each cell toward target direction
+        // Compute target point: center of mass + direction * CURSOR_DISTANCE
+        let (cx, cy) = player.center_of_mass();
+        let dir_len = (tx * tx + ty * ty).sqrt();
+        let (ndx, ndy) = if dir_len > 0.01 { (tx / dir_len, ty / dir_len) } else { (0.0, 0.0) };
+        let target_px = cx + ndx * CURSOR_DISTANCE;
+        let target_py = cy + ndy * CURSOR_DISTANCE;
+
+        // Move each cell independently toward target point
         for cell in &mut player.cells {
-            if cell.boost_ticks > 0 {
-                // Decelerating boost (post-split or post-eject)
-                let frac = cell.boost_ticks as f32 / SPLIT_DECEL_TICKS as f32;
-                cell.x += cell.vx * frac;
-                cell.y += cell.vy * frac;
-                cell.boost_ticks -= 1;
-                if cell.boost_ticks == 0 {
-                    cell.vx = 0.0;
-                    cell.vy = 0.0;
-                }
-            } else {
-                // Normal movement toward target direction
-                let speed = speed_for_mass(cell.mass);
-                let len = (tx * tx + ty * ty).sqrt();
-                if len > 0.01 {
-                    cell.x += (tx / len) * speed;
-                    cell.y += (ty / len) * speed;
+            if cell.launch_ticks > 0 {
+                // Launching: travel in fixed direction, decelerating
+                let frac = cell.launch_ticks as f32 / SPLIT_LAUNCH_TICKS as f32;
+                cell.x += cell.launch_dx * SPLIT_LAUNCH_SPEED * frac;
+                cell.y += cell.launch_dy * SPLIT_LAUNCH_SPEED * frac;
+                cell.launch_ticks -= 1;
+            } else if ndx != 0.0 || ndy != 0.0 {
+                let dx = target_px - cell.x;
+                let dy = target_py - cell.y;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > 1.0 {
+                    let max_speed = speed_for_mass(cell.mass);
+                    let speed = max_speed * (dist / CURSOR_DISTANCE).min(1.0);
+                    cell.x += (dx / dist) * speed;
+                    cell.y += (dy / dist) * speed;
                 }
             }
             let r = cell.radius();
             cell.x = cell.x.clamp(r, MAP_W - r);
             cell.y = cell.y.clamp(r, MAP_H - r);
-
-            // Decrement merge cooldown
-            cell.merge_cooldown = cell.merge_cooldown.saturating_sub(1);
+            cell.merge_timer = cell.merge_timer.saturating_sub(1);
         }
 
         // Split (edge-triggered: bit 0)
-        if actions & 1 != 0 && player.prev_actions & 1 == 0 {
-            // noop here — edge detection happens in datagram reader
-        }
-        // We check split from prev_actions tracking in tick input processing
-        // Actually, let's handle split directly from the action flag
-        // The client sets bit 0 once on press and clears after send
         if actions & 1 != 0 {
             let mut splits = Vec::new();
-            // Sort cells by mass descending for split priority
             let mut indices: Vec<usize> = (0..player.cells.len()).collect();
             indices.sort_by(|&a, &b| player.cells[b].mass.partial_cmp(&player.cells[a].mass).unwrap());
             let current_count = player.cells.len();
             let mut added = 0;
+            let len = (tx * tx + ty * ty).sqrt().max(0.01);
+            let dir_x = tx / len;
+            let dir_y = ty / len;
             for &idx in &indices {
                 if current_count + added >= MAX_CELLS { break; }
                 if player.cells[idx].mass < MIN_MASS_SPLIT { continue; }
-                let half = player.cells[idx].mass / 2.0;
-                let len = (tx * tx + ty * ty).sqrt().max(0.01);
-                let dx = tx / len;
-                let dy = ty / len;
-                splits.push((idx, half, dx, dy));
+                splits.push((idx, dir_x, dir_y));
                 added += 1;
             }
-            for (idx, half, dx, dy) in splits {
+            for (idx, dx, dy) in splits {
+                let half = player.cells[idx].mass / 2.0;
                 player.cells[idx].mass = half;
                 let mut new_cell = Cell::new(player.cells[idx].x, player.cells[idx].y, half);
-                new_cell.vx = dx * SPLIT_BOOST;
-                new_cell.vy = dy * SPLIT_BOOST;
-                new_cell.boost_ticks = SPLIT_DECEL_TICKS;
-                new_cell.merge_cooldown = MERGE_BASE_TICKS + (half * MERGE_MASS_FACTOR) as u32;
+                new_cell.launch_dx = dx;
+                new_cell.launch_dy = dy;
+                new_cell.launch_ticks = SPLIT_LAUNCH_TICKS;
+                new_cell.merge_timer = MERGE_DELAY_TICKS;
                 new_cells.push((pid, new_cell));
             }
         }
@@ -538,8 +542,10 @@ fn tick_room(room: &Room) {
             }
         }
 
-        // Clear edge-triggered actions (split)
-        // prev_actions is updated in the datagram reader
+        // Clear edge-triggered split flag so it only fires once per tick.
+        // For human players this is redundant (datagram reader overwrites prev_actions),
+        // but for bots whose AI only runs every 5 ticks, this prevents cascading splits.
+        player.prev_actions &= !1u8;
     }
 
     // Add new cells from splits
@@ -552,30 +558,34 @@ fn tick_room(room: &Room) {
     }
     world.ejected.extend(new_ejected);
 
-    // 2. Same-player cell physics (push apart or merge)
+    // 1b. Push apart same-player cells that can't merge yet (skip cells in launch)
     for player in world.players.values_mut() {
         if player.cells.len() < 2 { continue; }
         let n = player.cells.len();
         for i in 0..n {
             for j in (i + 1)..n {
+                // Don't push cells that are still launching
+                if player.cells[i].launch_ticks > 0 || player.cells[j].launch_ticks > 0 { continue; }
+                // Don't push cells that can merge (timer expired)
+                if player.cells[i].merge_timer == 0 && player.cells[j].merge_timer == 0 { continue; }
                 let dx = player.cells[j].x - player.cells[i].x;
                 let dy = player.cells[j].y - player.cells[i].y;
                 let dist = (dx * dx + dy * dy).sqrt();
                 let ri = player.cells[i].radius();
                 let rj = player.cells[j].radius();
-                let overlap = ri + rj - dist;
-                if overlap <= 0.0 { continue; }
-
-                // Can merge?
-                if player.cells[i].merge_cooldown == 0 && player.cells[j].merge_cooldown == 0 {
-                    // Merge j into i
-                    let mass_j = player.cells[j].mass;
-                    player.cells[i].mass += mass_j;
-                    player.cells[j].mass = 0.0; // mark for removal
-                } else {
-                    // Push apart
-                    if dist > 0.01 {
-                        let push = overlap * 0.5;
+                let min_dist = ri + rj;
+                if dist < min_dist {
+                    let overlap = min_dist - dist;
+                    let push = overlap * 0.4;
+                    if dist < 0.01 {
+                        // Coincident — push apart along deterministic axis
+                        let angle = (player.cells[i].id.wrapping_mul(7) as f32) * 0.01;
+                        let (nx, ny) = (angle.cos(), angle.sin());
+                        player.cells[i].x -= nx * push;
+                        player.cells[i].y -= ny * push;
+                        player.cells[j].x += nx * push;
+                        player.cells[j].y += ny * push;
+                    } else {
                         let nx = dx / dist;
                         let ny = dy / dist;
                         player.cells[i].x -= nx * push;
@@ -586,7 +596,33 @@ fn tick_room(room: &Room) {
                 }
             }
         }
-        // Remove merged (mass=0) cells
+        // Re-clamp after pushing
+        for cell in &mut player.cells {
+            let r = cell.radius();
+            cell.x = cell.x.clamp(r, MAP_W - r);
+            cell.y = cell.y.clamp(r, MAP_H - r);
+        }
+    }
+
+    // 2. Merge same-player cells (only when both timers expired and overlapping)
+    for player in world.players.values_mut() {
+        if player.cells.len() < 2 { continue; }
+        let n = player.cells.len();
+        for i in 0..n {
+            for j in (i + 1)..n {
+                if player.cells[i].mass < 0.1 || player.cells[j].mass < 0.1 { continue; }
+                if player.cells[i].merge_timer > 0 || player.cells[j].merge_timer > 0 { continue; }
+                let dx = player.cells[j].x - player.cells[i].x;
+                let dy = player.cells[j].y - player.cells[i].y;
+                let dist_sq = dx * dx + dy * dy;
+                let ri = player.cells[i].radius();
+                let rj = player.cells[j].radius();
+                if dist_sq < (ri + rj) * (ri + rj) {
+                    player.cells[i].mass += player.cells[j].mass;
+                    player.cells[j].mass = 0.0;
+                }
+            }
+        }
         player.cells.retain(|c| c.mass > 0.1);
     }
 
@@ -811,10 +847,10 @@ fn tick_room(room: &Room) {
                     for i in 0..fragment_count {
                         let angle = (i as f32 / fragment_count as f32) * std::f32::consts::TAU;
                         let mut frag = Cell::new(cx, cy, frag_mass);
-                        frag.vx = angle.cos() * SPLIT_BOOST;
-                        frag.vy = angle.sin() * SPLIT_BOOST;
-                        frag.boost_ticks = SPLIT_DECEL_TICKS;
-                        frag.merge_cooldown = MERGE_BASE_TICKS + (frag_mass * MERGE_MASS_FACTOR) as u32;
+                        frag.launch_dx = angle.cos();
+                        frag.launch_dy = angle.sin();
+                        frag.launch_ticks = SPLIT_LAUNCH_TICKS;
+                        frag.merge_timer = MERGE_DELAY_TICKS;
                         player.cells.push(frag);
                     }
                 }
@@ -920,16 +956,17 @@ fn tick_room(room: &Room) {
             Some(p) => p,
             None => continue,
         };
+
+        // Only re-evaluate AI every 5 ticks (250ms) — prevents oscillation
+        bot.ai_cooldown = bot.ai_cooldown.saturating_sub(1);
+        if bot.ai_cooldown > 0 { continue; }
+        bot.ai_cooldown = 5;
+
         let (bx, by) = bot.center_of_mass();
         let br = bot.cells.iter().map(|c| c.radius()).fold(0.0f32, f32::max);
+        bot.wander_ticks = bot.wander_ticks.saturating_sub(5);
 
-        // Decrement wander timer
-        bot.wander_ticks = bot.wander_ticks.saturating_sub(1);
-
-        let mut tx = bot.wander_dx;
-        let mut ty = bot.wander_dy;
         let mut action = 0u8;
-        let mut decided = false;
 
         // Priority 1: Flee from larger nearby cells
         let mut flee_dx = 0.0f32;
@@ -948,71 +985,64 @@ fn tick_room(room: &Room) {
         }
         if flee {
             let len = (flee_dx * flee_dx + flee_dy * flee_dy).sqrt().max(0.01);
-            tx = flee_dx / len;
-            ty = flee_dy / len;
-            decided = true;
+            bot.target_x = flee_dx / len;
+            bot.target_y = flee_dy / len;
+            bot.prev_actions = action;
+            continue;
         }
 
-        // Priority 2: Chase smaller nearby cells
-        if !decided {
-            let mut best_dist = BOT_CHASE_RANGE;
-            let mut chase_target = None;
-            for &(pid, cx, cy, cr, is_bot_target) in &other_cells {
-                if pid == bot_id { continue; }
-                if is_bot_target { continue; } // don't chase other bots
-                let dx = cx - bx;
-                let dy = cy - by;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist < best_dist && br > cr * EAT_RATIO {
-                    best_dist = dist;
-                    chase_target = Some((dx, dy, dist));
-                }
+        // Priority 2: Chase smaller nearby player cells
+        let mut best_dist = BOT_CHASE_RANGE;
+        let mut chase_target = None;
+        for &(pid, cx, cy, cr, is_bot_target) in &other_cells {
+            if pid == bot_id { continue; }
+            if is_bot_target { continue; }
+            let dx = cx - bx;
+            let dy = cy - by;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist < best_dist && br > cr * EAT_RATIO {
+                best_dist = dist;
+                chase_target = Some((dx, dy, dist));
             }
-            if let Some((dx, dy, dist)) = chase_target {
-                tx = dx / dist.max(0.01);
-                ty = dy / dist.max(0.01);
-                decided = true;
-                // Maybe split to reach them
-                if dist < SPLIT_BOOST * SPLIT_DECEL_TICKS as f32 * 3.0 && rand_f32() < 0.05 {
-                    action |= 1; // split
-                }
+        }
+        if let Some((dx, dy, dist)) = chase_target {
+            bot.target_x = dx / dist.max(0.01);
+            bot.target_y = dy / dist.max(0.01);
+            if dist < SPLIT_LAUNCH_SPEED * SPLIT_LAUNCH_TICKS as f32 * 2.0 && rand_f32() < 0.05 {
+                action |= 1;
             }
+            bot.prev_actions = action;
+            continue;
         }
 
         // Priority 3: Seek nearest pellet
-        if !decided {
-            let mut best_dist = BOT_PELLET_RANGE;
-            let mut pellet_target = None;
-            for &(px, py) in &pellet_positions {
-                let dx = px - bx;
-                let dy = py - by;
-                let dist = (dx * dx + dy * dy).sqrt();
-                if dist < best_dist {
-                    best_dist = dist;
-                    pellet_target = Some((dx, dy, dist));
-                }
-            }
-            if let Some((dx, dy, dist)) = pellet_target {
-                tx = dx / dist.max(0.01);
-                ty = dy / dist.max(0.01);
-                decided = true;
+        let mut best_pellet_dist = BOT_PELLET_RANGE;
+        let mut pellet_target = None;
+        for &(px, py) in &pellet_positions {
+            let dx = px - bx;
+            let dy = py - by;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist < best_pellet_dist {
+                best_pellet_dist = dist;
+                pellet_target = Some((dx, dy, dist));
             }
         }
-
-        // Priority 4: Wander (new random direction when timer expires)
-        if !decided {
-            if bot.wander_ticks == 0 {
-                let angle = rand_f32() * std::f32::consts::TAU;
-                bot.wander_dx = angle.cos();
-                bot.wander_dy = angle.sin();
-                bot.wander_ticks = (rand_f32() * BOT_WANDER_TICKS as f32) as u32 + 20;
-            }
-            tx = bot.wander_dx;
-            ty = bot.wander_dy;
+        if let Some((dx, dy, dist)) = pellet_target {
+            bot.target_x = dx / dist.max(0.01);
+            bot.target_y = dy / dist.max(0.01);
+            bot.prev_actions = action;
+            continue;
         }
 
-        bot.target_x = tx;
-        bot.target_y = ty;
+        // Priority 4: Wander
+        if bot.wander_ticks == 0 {
+            let angle = rand_f32() * std::f32::consts::TAU;
+            bot.wander_dx = angle.cos();
+            bot.wander_dy = angle.sin();
+            bot.wander_ticks = (rand_f32() * BOT_WANDER_TICKS as f32) as u32 + 20;
+        }
+        bot.target_x = bot.wander_dx;
+        bot.target_y = bot.wander_dy;
         bot.prev_actions = action;
     }
 
@@ -1045,13 +1075,13 @@ fn tick_room(room: &Room) {
         let view_r_sq = view_r * view_r;
 
         // Collect visible cells
-        let mut visible_cells: Vec<(u16, f32, f32, f32, u8)> = Vec::new(); // (owner_id, x, y, radius, color)
+        let mut visible_cells: Vec<(u16, u16, f32, f32, f32, u8)> = Vec::new(); // (owner_id, cell_id, x, y, radius, color)
         for (&pid, p) in players.iter() {
             for cell in &p.cells {
                 let dx = cell.x - cam_x;
                 let dy = cell.y - cam_y;
                 if dx * dx + dy * dy < view_r_sq {
-                    visible_cells.push((pid as u16, cell.x, cell.y, cell.radius(), p.color));
+                    visible_cells.push((pid as u16, cell.id, cell.x, cell.y, cell.radius(), p.color));
                 }
             }
         }
@@ -1100,12 +1130,13 @@ fn tick_room(room: &Room) {
         snap.extend_from_slice(&cam_y.to_le_bytes());
         snap.extend_from_slice(&zoom.to_le_bytes());
 
-        // Player cells: type 1, 17 bytes each
+        // Player cells: type 1, 19 bytes each
         snap.push(ENTITY_PLAYER_CELL);
         snap.extend_from_slice(&(visible_cells.len() as u16).to_le_bytes());
-        snap.push(17);
-        for (owner, x, y, radius, color) in &visible_cells {
+        snap.push(19);
+        for (owner, cell_id, x, y, radius, color) in &visible_cells {
             snap.extend_from_slice(&owner.to_le_bytes());
+            snap.extend_from_slice(&cell_id.to_le_bytes());
             snap.extend_from_slice(&x.to_le_bytes());
             snap.extend_from_slice(&y.to_le_bytes());
             snap.extend_from_slice(&radius.to_le_bytes());

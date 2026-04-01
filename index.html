@@ -6,7 +6,7 @@
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { overflow: hidden; background: #111; font-family: sans-serif; }
-    canvas { position: absolute; inset: 0; cursor: none; }
+    canvas { position: absolute; inset: 0; }
     #lobby {
       position: absolute; inset: 0; display: flex; flex-direction: column;
       align-items: center; justify-content: center; background: #f2fbf2; z-index: 10;
@@ -81,6 +81,7 @@
     const GRID_SPACING = 40;
     const INPUT_REDUNDANCY = 3;
     const INTERP_DELAY_MIN = 50, INTERP_DELAY_MAX = 200;
+    const CURSOR_DISTANCE = 200;
     const EXTRAP_MAX_MS = 150;
 
     const CELL_COLORS = [
@@ -139,6 +140,10 @@
     const inputBuffer = []; // [{seq, dirX, dirY, mask}]
     const inputSendTimes = new Map();
 
+    // Smoothed visual state for OTHER players' cells (exponential smoothing, no snapshot matching)
+    const cellVisuals = new Map(); // cellId -> {x, y, radius, color, owner, lastSeen}
+    const CELL_SMOOTH = 0.25; // blend factor per frame (higher = snappier, lower = smoother)
+
     const canvas = document.getElementById("canvas");
     const ctx = canvas.getContext("2d");
 
@@ -152,6 +157,29 @@
     function lerp(a, b, t) { return a + (b - a) * t; }
     function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
     function massToRadius(m) { return Math.sqrt(m) * RADIUS_FACTOR; }
+
+    // Move cells toward a target point (must match server logic exactly)
+    function moveCellsToTarget(cells, dirX, dirY) {
+      if (cells.length === 0) return;
+      let totalMass = 0, cx = 0, cy = 0;
+      for (const c of cells) { cx += c.x * c.mass; cy += c.y * c.mass; totalMass += c.mass; }
+      if (totalMass < 0.01) return;
+      cx /= totalMass; cy /= totalMass;
+      const dlen = Math.sqrt(dirX * dirX + dirY * dirY);
+      if (dlen < 0.01) return;
+      const ndx = dirX / dlen, ndy = dirY / dlen;
+      const tx = cx + ndx * CURSOR_DISTANCE, ty = cy + ndy * CURSOR_DISTANCE;
+      for (const c of cells) {
+        const dx = tx - c.x, dy = ty - c.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist > 1) {
+          const maxSpd = 4.4 * Math.pow(c.mass, -0.15);
+          const spd = maxSpd * Math.min(dist / CURSOR_DISTANCE, 1.0);
+          c.x = clamp(c.x + (dx / dist) * spd, c.radius, MAP_W - c.radius);
+          c.y = clamp(c.y + (dy / dist) * spd, c.radius, MAP_H - c.radius);
+        }
+      }
+    }
 
     function darkenColor(hex, factor) {
       const r = parseInt(hex.slice(1,3), 16);
@@ -291,10 +319,8 @@
           for (const c of myCells) {
             c.prevX = lerp(c.prevX ?? c.x, c.x, t0);
             c.prevY = lerp(c.prevY ?? c.y, c.y, t0);
-            const speed = 4.4 * Math.pow(c.mass, -0.15);
-            c.x = clamp(c.x + targetDirX * speed, c.radius, MAP_W - c.radius);
-            c.y = clamp(c.y + targetDirY * speed, c.radius, MAP_H - c.radius);
           }
+          moveCellsToTarget(myCells, targetDirX, targetDirY);
         }
 
         while (inputBuffer.length > 200) inputBuffer.shift();
@@ -323,11 +349,12 @@
         if (etype === E_CELL) {
           for (let i = 0; i < count; i++) {
             const owner = view.getUint16(off, true); off += 2;
+            const cellId = view.getUint16(off, true); off += 2;
             const x = view.getFloat32(off, true); off += 4;
             const y = view.getFloat32(off, true); off += 4;
             const radius = view.getFloat32(off, true); off += 4;
             const color = view.getUint8(off); off += 1;
-            cells.push({owner, x, y, radius, color});
+            cells.push({owner, cellId, x, y, radius, color});
           }
         } else if (etype === E_EJECTED) {
           for (let i = 0; i < count; i++) {
@@ -373,7 +400,28 @@
       const now = performance.now();
 
       if (snap.tick <= lastProcessedTick) return;
-      hideStatus(); // receiving data — connection is working
+      hideStatus();
+
+      // Update visual targets for other players' cells
+      const seenCells = new Set();
+      for (const c of snap.cells) {
+        if (c.owner === myId) continue;
+        seenCells.add(c.cellId);
+        let vis = cellVisuals.get(c.cellId);
+        if (!vis) {
+          // New cell — snap to position immediately
+          cellVisuals.set(c.cellId, {x: c.x, y: c.y, radius: c.radius, color: c.color, owner: c.owner, lastSeen: now});
+        } else {
+          // Existing cell — update target (smoothing happens in render loop)
+          vis.tx = c.x; vis.ty = c.y; vis.tr = c.radius;
+          vis.color = c.color; vis.owner = c.owner; vis.lastSeen = now;
+        }
+      }
+      // Remove cells not seen for 500ms (dead/merged/out of viewport)
+      for (const [id, vis] of cellVisuals) {
+        if (now - vis.lastSeen > 500) cellVisuals.delete(id);
+      }
+
       // Track packet loss from tick gaps
       if (lastProcessedTick > 0 && snap.tick > lastProcessedTick + 1) {
         lostPackets += snap.tick - lastProcessedTick - 1;
@@ -416,11 +464,7 @@
           const confirmed = snap.self_state.lastInputSeq;
           while (inputBuffer.length && inputBuffer[0].seq <= confirmed) inputBuffer.shift();
           for (const inp of inputBuffer) {
-            for (const c of myCells) {
-              const speed = 4.4 * Math.pow(c.mass, -0.15);
-              c.x = clamp(c.x + inp.dirX * speed, c.radius, MAP_W - c.radius);
-              c.y = clamp(c.y + inp.dirY * speed, c.radius, MAP_H - c.radius);
-            }
+            moveCellsToTarget(myCells, inp.dirX, inp.dirY);
           }
 
           // Restore display positions as prevX/prevY so lerp is smooth
@@ -464,9 +508,9 @@
       }
       lastSnapTime = now;
 
-      // Clock sync
+      // Clock sync (slow EWMA to resist RTT jitter)
       const measuredOffset = now - smoothRtt / 2 - snap.tick * TICK_MS;
-      clockOffset = clockOffset === null ? measuredOffset : clockOffset * 0.95 + measuredOffset * 0.05;
+      clockOffset = clockOffset === null ? measuredOffset : clockOffset * 0.98 + measuredOffset * 0.02;
       const serverTime = clockOffset + snap.tick * TICK_MS;
 
       interpBuffer.push({time: serverTime, ...snap});
@@ -603,8 +647,22 @@
     function drawLeaderboard() {
       const x = canvas.width - 210, y = 10, w = 200;
       const rowH = 22, headerH = 30;
-      const h = headerH + leaderboard.length * rowH + 8;
 
+      // Check if we're in the top 10
+      const inTop10 = leaderboard.some(e => e.id === myId);
+      // If not, compute our rank and replace the 10th slot
+      let myRank = -1;
+      let displayList = [...leaderboard];
+      if (!inTop10 && myId !== null && alive && lastMass > 0) {
+        myRank = leaderboard.filter(e => e.mass > lastMass).length + 1;
+        if (displayList.length >= 10) {
+          displayList[9] = {id: myId, mass: lastMass, rank: myRank};
+        } else {
+          displayList.push({id: myId, mass: lastMass, rank: myRank});
+        }
+      }
+
+      const h = headerH + displayList.length * rowH + 8;
       ctx.fillStyle = "rgba(0,0,0,0.4)";
       ctx.beginPath();
       ctx.roundRect(x, y, w, h, 4);
@@ -617,17 +675,18 @@
 
       ctx.font = "13px sans-serif";
       ctx.textAlign = "left";
-      for (let i = 0; i < leaderboard.length; i++) {
-        const entry = leaderboard[i];
+      for (let i = 0; i < displayList.length; i++) {
+        const entry = displayList[i];
         const ey = y + headerH + i * rowH;
-        // Highlight self
-        if (entry.id === myId) {
+        const rank = entry.rank || (i + 1);
+        const isSelf = entry.id === myId;
+        if (isSelf) {
           ctx.fillStyle = "rgba(255,255,255,0.2)";
           ctx.fillRect(x + 4, ey, w - 8, rowH);
         }
-        ctx.fillStyle = "#fff";
+        ctx.fillStyle = isSelf ? "#ffff44" : "#fff";
         const name = nameCache.get(entry.id) || `Player ${entry.id}`;
-        ctx.fillText(`${i + 1}. ${name}`, x + 12, ey + 16);
+        ctx.fillText(`${rank}. ${name}`, x + 12, ey + 16);
       }
     }
 
@@ -776,13 +835,11 @@
       ctx.scale(zoom, zoom);
       ctx.translate(-camX, -camY);
 
-      // Interpolated entities
-      const interp = getInterpState(now);
-      if (interp) {
-        const {a, b, t} = interp;
-
-        // Ejected mass
-        for (const ej of b.ejected) {
+      // Latest snapshot for ejected mass and viruses
+      const latest = interpBuffer.length > 0 ? interpBuffer[interpBuffer.length - 1] : null;
+      if (latest) {
+        // Ejected mass (from latest snapshot, no interpolation needed — they move fast)
+        for (const ej of latest.ejected) {
           ctx.globalAlpha = 0.8;
           ctx.beginPath();
           ctx.arc(ej.x, ej.y, ej.radius, 0, Math.PI * 2);
@@ -792,60 +849,41 @@
         }
 
         // Viruses
-        for (const v of b.viruses) {
+        for (const v of latest.viruses) {
           drawVirus(v.x, v.y);
         }
+      }
 
-        // Other players' cells (interpolated)
-        // Collect cells, sort by radius ascending (smaller on top)
-        const otherCells = [];
-        const bCellMap = new Map();
-        for (const c of b.cells) {
-          const key = `${c.owner}_${c.x.toFixed(0)}_${c.y.toFixed(0)}`;
-          bCellMap.set(key, c);
+      // Other players' cells — exponential smoothing (no snapshot matching)
+      // Each cell independently smooths toward its latest server position
+      const otherCells = [];
+      for (const [cellId, vis] of cellVisuals) {
+        if (vis.tx !== undefined) {
+          vis.x += (vis.tx - vis.x) * CELL_SMOOTH;
+          vis.y += (vis.ty - vis.y) * CELL_SMOOTH;
+          vis.radius += (vis.tr - vis.radius) * CELL_SMOOTH;
         }
-        for (const cb of b.cells) {
-          if (cb.owner === myId) continue;
-          // Find matching cell in a
-          let ax = cb.x, ay = cb.y, ar = cb.radius;
-          for (const ca of a.cells) {
-            if (ca.owner === cb.owner) {
-              // Simple nearest match
-              const dx = cb.x - ca.x, dy = cb.y - ca.y;
-              if (dx*dx + dy*dy < 10000) {
-                ax = ca.x; ay = ca.y; ar = ca.radius;
-                break;
-              }
-            }
-          }
-          otherCells.push({
-            x: lerp(ax, cb.x, t),
-            y: lerp(ay, cb.y, t),
-            radius: lerp(ar, cb.radius, t),
-            color: cb.color,
-            owner: cb.owner,
-          });
-        }
-        otherCells.sort((a, b) => a.radius - b.radius);
+        otherCells.push(vis);
+      }
+      otherCells.sort((a, b) => a.radius - b.radius);
 
-        // Draw other cells (circles first, then names so text isn't occluded)
-        for (const c of otherCells) {
-          drawCell(c.x, c.y, c.radius, c.color, null, false);
-        }
-        for (const c of otherCells) {
-          const name = nameCache.get(c.owner) || `${c.owner}`;
-          const screenR = c.radius * zoom;
-          if (screenR > 20 && name) {
-            const fontSize = Math.max(12, c.radius * 0.4);
-            ctx.font = `bold ${fontSize}px sans-serif`;
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.lineWidth = 3;
-            ctx.strokeStyle = "#000";
-            ctx.strokeText(name, c.x, c.y);
-            ctx.fillStyle = "#fff";
-            ctx.fillText(name, c.x, c.y);
-          }
+      // Draw other cells (circles first, then names)
+      for (const c of otherCells) {
+        drawCell(c.x, c.y, c.radius, c.color, null, false);
+      }
+      for (const c of otherCells) {
+        const name = nameCache.get(c.owner) || `${c.owner}`;
+        const screenR = c.radius * zoom;
+        if (screenR > 20 && name) {
+          const fontSize = Math.max(12, c.radius * 0.4);
+          ctx.font = `bold ${fontSize}px sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = "#000";
+          ctx.strokeText(name, c.x, c.y);
+          ctx.fillStyle = "#fff";
+          ctx.fillText(name, c.x, c.y);
         }
       }
 
