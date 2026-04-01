@@ -370,6 +370,32 @@ impl SpatialGrid {
     }
 }
 
+// Spatial grid for pellet queries (avoids O(cells * pellets) brute force)
+struct PelletGrid {
+    cells: HashMap<(i32, i32), Vec<usize>>, // pellet index
+}
+
+impl PelletGrid {
+    fn new() -> Self { Self { cells: HashMap::new() } }
+
+    fn insert(&mut self, x: f32, y: f32, pellet_idx: usize) {
+        self.cells.entry(SpatialGrid::key(x, y)).or_default().push(pellet_idx);
+    }
+
+    fn nearby(&self, x: f32, y: f32) -> impl Iterator<Item = &usize> {
+        let (gx, gy) = SpatialGrid::key(x, y);
+        let mut result = Vec::new();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(v) = self.cells.get(&(gx + dx, gy + dy)) {
+                    result.extend(v.iter());
+                }
+            }
+        }
+        result.into_iter()
+    }
+}
+
 // --- Room management ---
 
 fn reap_stale_clients(room: &Room, sessions: &Sessions) {
@@ -725,13 +751,19 @@ fn tick_room(room: &Room) {
         world.players.remove(&id);
     }
 
-    // 5. Pellet consumption (destructure to get independent borrows)
+    // 5. Pellet consumption (spatial-indexed for O(cells * nearby) instead of O(cells * all_pellets))
     let World { players, pellets, ejected, viruses } = &mut *world;
+    let mut pellet_grid = PelletGrid::new();
+    for (pi, pellet) in pellets.iter().enumerate() {
+        pellet_grid.insert(pellet.x, pellet.y, pi);
+    }
     let mut eaten_pellet_ids: Vec<u16> = Vec::new();
     for player in players.values_mut() {
         for cell in &mut player.cells {
             let r = cell.radius();
-            for pellet in pellets.iter() {
+            for &pi in pellet_grid.nearby(cell.x, cell.y) {
+                if pi >= pellets.len() { continue; }
+                let pellet = &pellets[pi];
                 let dx = cell.x - pellet.x;
                 let dy = cell.y - pellet.y;
                 if dx * dx + dy * dy < (r + PELLET_RADIUS) * (r + PELLET_RADIUS) {
@@ -877,28 +909,34 @@ fn tick_room(room: &Room) {
         }
     }
 
-    // 9. Mass decay
-    for player in players.values_mut() {
-        for cell in &mut player.cells {
-            if cell.mass > DECAY_THRESHOLD {
-                cell.mass -= cell.mass * DECAY_RATE;
+    // 9. Mass decay (every 5 ticks, rate scaled by 5 to compensate)
+    if tick % 5 == 0 {
+        for player in players.values_mut() {
+            for cell in &mut player.cells {
+                if cell.mass > DECAY_THRESHOLD {
+                    cell.mass -= cell.mass * DECAY_RATE * 5.0;
+                }
             }
         }
     }
 
-    // 10. Respawn pellets
-    while pellets.len() < PELLET_COUNT {
-        let p = random_pellet();
-        let _ = room.event_tx.send((u64::MAX, format!(
-            "!pellet:spawn:{}:{}:{}:{}",
-            p.id, p.x as i32, p.y as i32, p.color
-        )));
-        pellets.push(p);
+    // 10. Respawn pellets (every 5 ticks, offset from decay)
+    if tick % 5 == 2 {
+        while pellets.len() < PELLET_COUNT {
+            let p = random_pellet();
+            let _ = room.event_tx.send((u64::MAX, format!(
+                "!pellet:spawn:{}:{}:{}:{}",
+                p.id, p.x as i32, p.y as i32, p.color
+            )));
+            pellets.push(p);
+        }
     }
 
-    // 11. Respawn viruses
-    while viruses.len() < VIRUS_COUNT {
-        viruses.push(random_virus());
+    // 11. Respawn viruses (every 10 ticks)
+    if tick % 10 == 4 {
+        while viruses.len() < VIRUS_COUNT {
+            viruses.push(random_virus());
+        }
     }
 
     // 12. Bot lifecycle — maintain MIN_PLAYERS in the room
@@ -1046,15 +1084,21 @@ fn tick_room(room: &Room) {
         bot.prev_actions = action;
     }
 
-    // 14. Build leaderboard (top 10 by total mass)
-    let mut leaders: Vec<(u64, f32)> = players.iter()
-        .map(|(&id, p)| (id, p.total_mass()))
-        .collect();
-    leaders.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-    leaders.truncate(10);
+    // 14. Build leaderboard (every 5 ticks — sorting is expensive)
+    let leaders: Vec<(u64, f32)> = if tick % 5 == 3 {
+        let mut l: Vec<(u64, f32)> = players.iter()
+            .map(|(&id, p)| (id, p.total_mass()))
+            .collect();
+        l.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        l.truncate(10);
+        l
+    } else {
+        Vec::new()
+    };
 
-    // 15. Build per-client snapshots
+    // 15. Build per-client snapshots (reuse a single buffer to avoid per-client allocation)
     let clients = room.clients.lock().unwrap();
+    let mut snap_buf: Vec<u8> = Vec::with_capacity(2048);
 
     for (&client_id, handle) in clients.iter() {
         // Determine camera: own player, or spectate killer if dead
@@ -1121,83 +1165,87 @@ fn tick_room(room: &Room) {
             })
             .collect();
 
-        // Build snapshot
-        let mut snap = Vec::with_capacity(256);
+        // Build snapshot into reusable buffer
+        snap_buf.clear();
 
         // Header: [u32 tick] [f32 cam_x] [f32 cam_y] [f32 zoom]
-        snap.extend_from_slice(&tick.to_le_bytes());
-        snap.extend_from_slice(&cam_x.to_le_bytes());
-        snap.extend_from_slice(&cam_y.to_le_bytes());
-        snap.extend_from_slice(&zoom.to_le_bytes());
+        snap_buf.extend_from_slice(&tick.to_le_bytes());
+        snap_buf.extend_from_slice(&cam_x.to_le_bytes());
+        snap_buf.extend_from_slice(&cam_y.to_le_bytes());
+        snap_buf.extend_from_slice(&zoom.to_le_bytes());
 
         // Player cells: type 1, 19 bytes each
-        snap.push(ENTITY_PLAYER_CELL);
-        snap.extend_from_slice(&(visible_cells.len() as u16).to_le_bytes());
-        snap.push(19);
+        snap_buf.push(ENTITY_PLAYER_CELL);
+        snap_buf.extend_from_slice(&(visible_cells.len() as u16).to_le_bytes());
+        snap_buf.push(19);
         for (owner, cell_id, x, y, radius, color) in &visible_cells {
-            snap.extend_from_slice(&owner.to_le_bytes());
-            snap.extend_from_slice(&cell_id.to_le_bytes());
-            snap.extend_from_slice(&x.to_le_bytes());
-            snap.extend_from_slice(&y.to_le_bytes());
-            snap.extend_from_slice(&radius.to_le_bytes());
-            snap.push(*color);
+            snap_buf.extend_from_slice(&owner.to_le_bytes());
+            snap_buf.extend_from_slice(&cell_id.to_le_bytes());
+            snap_buf.extend_from_slice(&x.to_le_bytes());
+            snap_buf.extend_from_slice(&y.to_le_bytes());
+            snap_buf.extend_from_slice(&radius.to_le_bytes());
+            snap_buf.push(*color);
         }
 
         // Ejected mass: type 4, 13 bytes each
-        snap.push(ENTITY_EJECTED);
-        snap.extend_from_slice(&(visible_ejected.len() as u16).to_le_bytes());
-        snap.push(13);
+        snap_buf.push(ENTITY_EJECTED);
+        snap_buf.extend_from_slice(&(visible_ejected.len() as u16).to_le_bytes());
+        snap_buf.push(13);
         for ej in &visible_ejected {
-            snap.extend_from_slice(&ej.x.to_le_bytes());
-            snap.extend_from_slice(&ej.y.to_le_bytes());
-            snap.extend_from_slice(&mass_to_radius(ej.mass).to_le_bytes());
-            snap.push(ej.color);
+            snap_buf.extend_from_slice(&ej.x.to_le_bytes());
+            snap_buf.extend_from_slice(&ej.y.to_le_bytes());
+            snap_buf.extend_from_slice(&mass_to_radius(ej.mass).to_le_bytes());
+            snap_buf.push(ej.color);
         }
 
         // Viruses: type 5, 8 bytes each
-        snap.push(ENTITY_VIRUS);
-        snap.extend_from_slice(&(visible_viruses.len() as u16).to_le_bytes());
-        snap.push(8);
+        snap_buf.push(ENTITY_VIRUS);
+        snap_buf.extend_from_slice(&(visible_viruses.len() as u16).to_le_bytes());
+        snap_buf.push(8);
         for v in &visible_viruses {
-            snap.extend_from_slice(&v.x.to_le_bytes());
-            snap.extend_from_slice(&v.y.to_le_bytes());
+            snap_buf.extend_from_slice(&v.x.to_le_bytes());
+            snap_buf.extend_from_slice(&v.y.to_le_bytes());
         }
 
-        // Leaderboard: type 6, 6 bytes each
-        snap.push(ENTITY_LEADERBOARD);
-        snap.extend_from_slice(&(leaders.len() as u16).to_le_bytes());
-        snap.push(6);
-        for (id, mass) in &leaders {
-            snap.extend_from_slice(&(*id as u16).to_le_bytes());
-            snap.extend_from_slice(&mass.to_le_bytes());
+        // Leaderboard: type 6, 6 bytes each (only included when computed)
+        if !leaders.is_empty() {
+            snap_buf.push(ENTITY_LEADERBOARD);
+            snap_buf.extend_from_slice(&(leaders.len() as u16).to_le_bytes());
+            snap_buf.push(6);
+            for (id, mass) in &leaders {
+                snap_buf.extend_from_slice(&(*id as u16).to_le_bytes());
+                snap_buf.extend_from_slice(&mass.to_le_bytes());
+            }
         }
 
         // Self-state: type 7, 8 bytes
-        snap.push(ENTITY_SELF_STATE);
-        snap.extend_from_slice(&1u16.to_le_bytes());
-        snap.push(8);
-        snap.extend_from_slice(&(client_id as u16).to_le_bytes());
+        snap_buf.push(ENTITY_SELF_STATE);
+        snap_buf.extend_from_slice(&1u16.to_le_bytes());
+        snap_buf.push(8);
+        snap_buf.extend_from_slice(&(client_id as u16).to_le_bytes());
         let (input_seq, cell_count) = if let Some(player) = players.get(&client_id) {
             (player.last_input_seq, player.cells.len() as u16)
         } else {
             (0u32, 0u16) // dead — 0 cells signals death to the client
         };
-        snap.extend_from_slice(&input_seq.to_le_bytes());
-        snap.extend_from_slice(&cell_count.to_le_bytes());
+        snap_buf.extend_from_slice(&input_seq.to_le_bytes());
+        snap_buf.extend_from_slice(&cell_count.to_le_bytes());
 
-        // Server stats: type 8, 12 bytes
-        let tick_us = room.last_tick_us.load(Ordering::Relaxed);
-        let budget_bps = ((tick_us as u64 * 10000) / 50000).min(65535) as u16; // basis points (0.01%)
-        snap.push(ENTITY_SERVER_STATS);
-        snap.extend_from_slice(&1u16.to_le_bytes());
-        snap.push(12);
-        snap.extend_from_slice(&tick_us.to_le_bytes());
-        snap.extend_from_slice(&(players.len() as u16).to_le_bytes());
-        snap.extend_from_slice(&budget_bps.to_le_bytes());
-        snap.extend_from_slice(&process_rss_kb().to_le_bytes());
+        // Server stats: type 8, 12 bytes (every 10 ticks)
+        if tick % 10 == 0 {
+            let tick_us = room.last_tick_us.load(Ordering::Relaxed);
+            let budget_bps = ((tick_us as u64 * 10000) / 50000).min(65535) as u16;
+            snap_buf.push(ENTITY_SERVER_STATS);
+            snap_buf.extend_from_slice(&1u16.to_le_bytes());
+            snap_buf.push(12);
+            snap_buf.extend_from_slice(&tick_us.to_le_bytes());
+            snap_buf.extend_from_slice(&(players.len() as u16).to_le_bytes());
+            snap_buf.extend_from_slice(&budget_bps.to_le_bytes());
+            snap_buf.extend_from_slice(&process_rss_kb().to_le_bytes());
+        }
 
-        snap.push(ENTITY_END);
-        let _ = handle.snap_tx.send(snap);
+        snap_buf.push(ENTITY_END);
+        let _ = handle.snap_tx.send(snap_buf.clone());
     }
 }
 
@@ -1223,19 +1271,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let tick_rooms = Arc::clone(&rooms);
     let tick_sessions = Arc::clone(&sessions);
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(TICK_MS));
+        let tick_duration = Duration::from_millis(TICK_MS);
+        let max_catch_up: u32 = 3; // cap catch-up to prevent death spiral
+        let mut last_tick = std::time::Instant::now();
         loop {
-            interval.tick().await;
+            tokio::time::sleep(Duration::from_millis(TICK_MS / 2)).await;
+            let now = std::time::Instant::now();
+            let elapsed = now.duration_since(last_tick);
+            let ticks_due = (elapsed.as_millis() as u32 / TICK_MS as u32).min(max_catch_up);
+            if ticks_due == 0 { continue; }
+            last_tick += tick_duration * ticks_due;
             let rooms = tick_rooms.read().unwrap();
-            for room in rooms.values() {
-                let start = std::time::Instant::now();
-                tick_room(room);
-                let elapsed_us = start.elapsed().as_micros() as u32;
-                // EWMA smooth: 90% old + 10% new
-                let prev = room.last_tick_us.load(Ordering::Relaxed);
-                let smoothed = if prev == 0 { elapsed_us } else { (prev * 9 + elapsed_us) / 10 };
-                room.last_tick_us.store(smoothed, Ordering::Relaxed);
-                reap_stale_clients(room, &tick_sessions);
+            for _ in 0..ticks_due {
+                for room in rooms.values() {
+                    let start = std::time::Instant::now();
+                    tick_room(room);
+                    let elapsed_us = start.elapsed().as_micros() as u32;
+                    let prev = room.last_tick_us.load(Ordering::Relaxed);
+                    let smoothed = if prev == 0 { elapsed_us } else { (prev * 9 + elapsed_us) / 10 };
+                    room.last_tick_us.store(smoothed, Ordering::Relaxed);
+                    reap_stale_clients(room, &tick_sessions);
+                }
             }
         }
     });

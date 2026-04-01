@@ -142,7 +142,8 @@
 
     // Smoothed visual state for OTHER players' cells (exponential smoothing, no snapshot matching)
     const cellVisuals = new Map(); // cellId -> {x, y, radius, color, owner, lastSeen}
-    const CELL_SMOOTH = 0.25; // blend factor per frame (higher = snappier, lower = smoother)
+    const SMOOTH_HALFLIFE_MS = 60; // frame-rate-independent smoothing halflife
+    let lastRenderTime = performance.now();
 
     const canvas = document.getElementById("canvas");
     const ctx = canvas.getContext("2d");
@@ -810,11 +811,18 @@
 
     function render() {
       const now = performance.now();
+      const dt = now - lastRenderTime;
+      lastRenderTime = now;
 
-      // Smooth camera
-      camX += (targetCamX - camX) * 0.1;
-      camY += (targetCamY - camY) * 0.1;
-      zoom += (targetZoom - zoom) * 0.05;
+      // Frame-rate-independent smoothing factor
+      const cellAlpha = 1 - Math.pow(0.5, dt / SMOOTH_HALFLIFE_MS);
+      const camAlpha = 1 - Math.pow(0.5, dt / 40);
+      const zoomAlpha = 1 - Math.pow(0.5, dt / 80);
+
+      // Smooth camera (frame-rate-independent)
+      camX += (targetCamX - camX) * camAlpha;
+      camY += (targetCamY - camY) * camAlpha;
+      zoom += (targetZoom - zoom) * zoomAlpha;
 
       // Clear
       ctx.fillStyle = "#f2fbf2";
@@ -854,14 +862,13 @@
         }
       }
 
-      // Other players' cells — exponential smoothing (no snapshot matching)
-      // Each cell independently smooths toward its latest server position
+      // Other players' cells — frame-rate-independent exponential smoothing
       const otherCells = [];
       for (const [cellId, vis] of cellVisuals) {
         if (vis.tx !== undefined) {
-          vis.x += (vis.tx - vis.x) * CELL_SMOOTH;
-          vis.y += (vis.ty - vis.y) * CELL_SMOOTH;
-          vis.radius += (vis.tr - vis.radius) * CELL_SMOOTH;
+          vis.x += (vis.tx - vis.x) * cellAlpha;
+          vis.y += (vis.ty - vis.y) * cellAlpha;
+          vis.radius += (vis.tr - vis.radius) * cellAlpha;
         }
         otherCells.push(vis);
       }
