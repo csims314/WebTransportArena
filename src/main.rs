@@ -10,6 +10,51 @@ use wtransport::{Endpoint, Identity, ServerConfig};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+// --- Tick profiling ring buffer ---
+const TICK_LOG_CAP: usize = 1200; // 60 seconds at 20Hz
+
+struct TickSample {
+    tick: u32,
+    duration_us: u32,
+    players: u16,
+    cells: u16,
+    ejected: u16,
+    mem_kb: u32,
+    wall_ms: u64, // milliseconds since server start
+}
+
+struct TickLog {
+    samples: Mutex<Vec<TickSample>>,
+    start: std::time::Instant,
+}
+
+impl TickLog {
+    fn new() -> Self {
+        Self { samples: Mutex::new(Vec::with_capacity(TICK_LOG_CAP)), start: std::time::Instant::now() }
+    }
+    fn push(&self, tick: u32, duration_us: u32, players: u16, cells: u16, ejected: u16, mem_kb: u32) {
+        let wall_ms = self.start.elapsed().as_millis() as u64;
+        let mut buf = self.samples.lock().unwrap();
+        if buf.len() >= TICK_LOG_CAP { let excess = buf.len() - TICK_LOG_CAP + 1; buf.drain(..excess); }
+        buf.push(TickSample { tick, duration_us, players, cells, ejected, mem_kb, wall_ms });
+    }
+    fn to_json(&self) -> String {
+        let buf = self.samples.lock().unwrap();
+        let mut out = String::from("[");
+        for (i, s) in buf.iter().enumerate() {
+            if i > 0 { out.push(','); }
+            out.push_str(&format!(
+                "[{},{},{},{},{},{},{}]",
+                s.tick, s.duration_us, s.players, s.cells, s.ejected, s.mem_kb, s.wall_ms
+            ));
+        }
+        out.push(']');
+        out
+    }
+}
+
+static TICK_LOG: std::sync::OnceLock<TickLog> = std::sync::OnceLock::new();
+
 fn base64_encode(data: &[u8]) -> String {
     const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
@@ -73,7 +118,7 @@ const ENTITY_EJECTED: u8 = 4;      // 13 bytes: [f32 x, f32 y, f32 radius, u8 co
 const ENTITY_VIRUS: u8 = 5;        // 8 bytes: [f32 x, f32 y]
 const ENTITY_LEADERBOARD: u8 = 6;  // 6 bytes: [u16 id, f32 mass]
 const ENTITY_SELF_STATE: u8 = 7;   // 8 bytes: [u16 id, u32 last_input_seq, u16 cell_count]
-const ENTITY_SERVER_STATS: u8 = 8; // 12 bytes: [u32 tick_us, u16 player_count, u16 budget_bps, u32 mem_kb]
+const ENTITY_SERVER_STATS: u8 = 8; // 20 bytes: [u32 tick_us, u16 player_count, u16 budget_bps, u32 mem_kb, u32 peak_tick_us, u16 cell_count, u16 ejected_count]
 
 const CLIENT_TIMEOUT_TICKS: u32 = 200;
 const RECONNECT_GRACE_TICKS: u32 = 600;
@@ -356,6 +401,7 @@ struct ClientHandle {
     dgram_count: u32,
     rate_window_tick: u32,
     killed_by: Option<u64>, // player id of killer (for spectating after death)
+    spectate_pos: Option<(f32, f32, f32)>, // (x, y, zoom) last known killer position
 }
 
 struct Room {
@@ -366,6 +412,7 @@ struct Room {
     event_tx: broadcast::Sender<(u64, String)>,
     tick_count: AtomicU32,
     last_tick_us: AtomicU32, // smoothed tick duration in microseconds
+    peak_tick_us: AtomicU32, // peak tick duration (reset every stats send)
 }
 
 impl Room {
@@ -378,6 +425,7 @@ impl Room {
             event_tx,
             tick_count: AtomicU32::new(0),
             last_tick_us: AtomicU32::new(0),
+            peak_tick_us: AtomicU32::new(0),
         }
     }
 }
@@ -1171,10 +1219,10 @@ fn tick_room(room: &Room) {
     };
 
     // 15. Build per-client snapshots (reuse a single buffer to avoid per-client allocation)
-    let clients = room.clients.lock().unwrap();
+    let mut clients = room.clients.lock().unwrap();
     let mut snap_buf: Vec<u8> = Vec::with_capacity(2048);
 
-    for (&client_id, handle) in clients.iter() {
+    for (&client_id, handle) in clients.iter_mut() {
         // Determine camera: own player, or spectate killer if dead
         let (cam_x, cam_y, zoom, view_r, _is_dead) = if let Some(player) = players.get(&client_id) {
             let (cx, cy) = player.center_of_mass();
@@ -1183,7 +1231,12 @@ fn tick_room(room: &Room) {
             // Spectate the killer
             if let Some(killer) = players.get(&killer_id) {
                 let (cx, cy) = killer.center_of_mass();
-                (cx, cy, killer.zoom(), killer.viewport_radius(), true)
+                let z = killer.zoom();
+                handle.spectate_pos = Some((cx, cy, z));
+                (cx, cy, z, killer.viewport_radius(), true)
+            } else if let Some((sx, sy, sz)) = handle.spectate_pos {
+                // Killer died/disconnected — hold last known position
+                (sx, sy, sz, (1200.0 / sz).max(600.0), true)
             } else {
                 (MAP_W / 2.0, MAP_H / 2.0, 0.5, 1200.0, true)
             }
@@ -1305,17 +1358,23 @@ fn tick_room(room: &Room) {
         snap_buf.extend_from_slice(&input_seq.to_le_bytes());
         snap_buf.extend_from_slice(&cell_count.to_le_bytes());
 
-        // Server stats: type 8, 12 bytes (every 10 ticks)
+        // Server stats: type 8, 20 bytes (every 10 ticks)
         if tick % 10 == 0 {
             let tick_us = room.last_tick_us.load(Ordering::Relaxed);
+            let peak_us = room.peak_tick_us.swap(0, Ordering::Relaxed);
             let budget_bps = ((tick_us as u64 * 10000) / 50000).min(65535) as u16;
+            let total_cells: u16 = players.values().map(|p| p.cells.len() as u16).sum();
+            let ejected_count = ejected.len() as u16;
             snap_buf.push(ENTITY_SERVER_STATS);
             snap_buf.extend_from_slice(&1u16.to_le_bytes());
-            snap_buf.push(12);
+            snap_buf.push(20);
             snap_buf.extend_from_slice(&tick_us.to_le_bytes());
             snap_buf.extend_from_slice(&(players.len() as u16).to_le_bytes());
             snap_buf.extend_from_slice(&budget_bps.to_le_bytes());
             snap_buf.extend_from_slice(&process_rss_kb().to_le_bytes());
+            snap_buf.extend_from_slice(&peak_us.to_le_bytes());
+            snap_buf.extend_from_slice(&total_cells.to_le_bytes());
+            snap_buf.extend_from_slice(&ejected_count.to_le_bytes());
         }
 
         snap_buf.push(ENTITY_END);
@@ -1324,6 +1383,160 @@ fn tick_room(room: &Room) {
 }
 
 // --- Server ---
+
+const DEBUG_HTML: &str = r##"<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Server Debug</title>
+<style>
+body{background:#111;color:#eee;font:13px monospace;margin:16px}
+canvas{display:block;margin:8px 0;background:#1a1a1a;border:1px solid #333;border-radius:4px}
+h2{margin:16px 0 4px;font-size:14px;color:#aaa}
+.spike{color:#f44;padding:2px 4px}
+.stat{display:inline-block;min-width:180px;margin:4px 8px;padding:6px 10px;background:#222;border-radius:4px}
+.stat b{color:#0f0}
+#controls{margin:8px 0}
+#controls label{margin-right:16px}
+</style></head><body>
+<h1>Server Performance Dashboard</h1>
+<div id="stats"></div>
+<div id="controls">
+  <label><input type="checkbox" id="autoRefresh" checked> Auto-refresh (1s)</label>
+  <label>Spike threshold: <input type="number" id="spikeMs" value="5" min="1" max="50" style="width:50px">ms</label>
+</div>
+<h2>Tick Duration (ms)</h2>
+<canvas id="tickChart" width="1100" height="200"></canvas>
+<h2>Entity Counts</h2>
+<canvas id="entityChart" width="1100" height="150"></canvas>
+<h2>Recent Spikes</h2>
+<div id="spikes" style="max-height:300px;overflow-y:auto"></div>
+<script>
+const tickCanvas = document.getElementById("tickChart");
+const entityCanvas = document.getElementById("entityChart");
+const tCtx = tickCanvas.getContext("2d");
+const eCtx = entityCanvas.getContext("2d");
+let data = [];
+
+async function fetchData() {
+  try {
+    const r = await fetch("/debug/data");
+    data = await r.json();
+    render();
+  } catch(e) { console.error(e); }
+}
+
+function render() {
+  if (!data.length) return;
+  const spikeMs = parseFloat(document.getElementById("spikeMs").value) || 5;
+  // data format: [tick, duration_us, players, cells, ejected, mem_kb, wall_ms]
+  const n = data.length;
+  const last = data[n-1];
+  const avgUs = data.slice(-100).reduce((s,d) => s + d[1], 0) / Math.min(n, 100);
+  const maxUs = data.slice(-600).reduce((m,d) => Math.max(m, d[1]), 0);
+  const spikes = data.filter(d => d[1] > spikeMs * 1000);
+
+  // Stats bar
+  document.getElementById("stats").innerHTML = [
+    `<span class="stat">Avg tick: <b>${(avgUs/1000).toFixed(3)}ms</b></span>`,
+    `<span class="stat">Peak (30s): <b>${(maxUs/1000).toFixed(3)}ms</b></span>`,
+    `<span class="stat">Players: <b>${last[2]}</b></span>`,
+    `<span class="stat">Cells: <b>${last[3]}</b></span>`,
+    `<span class="stat">Ejected: <b>${last[4]}</b></span>`,
+    `<span class="stat">Memory: <b>${last[5] > 1024 ? (last[5]/1024).toFixed(1)+"MB" : last[5]+"KB"}</b></span>`,
+    `<span class="stat">Spikes >${spikeMs}ms: <b class="${spikes.length?"spike":""}">${spikes.length}</b></span>`,
+    `<span class="stat">Uptime: <b>${(last[6]/1000).toFixed(0)}s</b></span>`,
+  ].join("");
+
+  // Tick duration chart
+  drawChart(tCtx, tickCanvas, data, 1, d => d[1]/1000, "ms", [
+    {v: spikeMs, color:"#f44", label:`${spikeMs}ms`},
+    {v: 50, color:"#f44", label:"50ms budget"},
+  ]);
+
+  // Entity chart
+  const ew = entityCanvas.width, eh = entityCanvas.height;
+  eCtx.clearRect(0, 0, ew, eh);
+  const pad = 40, gw = ew - pad*2, gh = eh - 30;
+  const maxE = data.reduce((m,d) => Math.max(m, d[3], d[4]), 10);
+  eCtx.strokeStyle = "#333"; eCtx.lineWidth = 1;
+  for (let y = 0; y <= 4; y++) {
+    const yy = 10 + gh - (y/4)*gh;
+    eCtx.beginPath(); eCtx.moveTo(pad, yy); eCtx.lineTo(pad+gw, yy); eCtx.stroke();
+    eCtx.fillStyle = "#666"; eCtx.textAlign = "right"; eCtx.font = "10px monospace";
+    eCtx.fillText(Math.round(maxE*y/4), pad-4, yy+3);
+  }
+  const step = Math.max(1, Math.floor(n / gw));
+  // Cells line
+  eCtx.strokeStyle = "#4f4"; eCtx.lineWidth = 1.5; eCtx.beginPath();
+  for (let i = 0; i < n; i += step) {
+    const x = pad + (i/n)*gw, y = 10 + gh - (data[i][3]/maxE)*gh;
+    i === 0 ? eCtx.moveTo(x, y) : eCtx.lineTo(x, y);
+  }
+  eCtx.stroke();
+  // Ejected line
+  eCtx.strokeStyle = "#f80"; eCtx.beginPath();
+  for (let i = 0; i < n; i += step) {
+    const x = pad + (i/n)*gw, y = 10 + gh - (data[i][4]/maxE)*gh;
+    i === 0 ? eCtx.moveTo(x, y) : eCtx.lineTo(x, y);
+  }
+  eCtx.stroke();
+  // Legend
+  eCtx.font = "11px monospace"; eCtx.textAlign = "left";
+  eCtx.fillStyle = "#4f4"; eCtx.fillText("— Cells", pad+gw-120, 22);
+  eCtx.fillStyle = "#f80"; eCtx.fillText("— Ejected", pad+gw-50, 22);
+
+  // Spikes list
+  const recentSpikes = spikes.slice(-50).reverse();
+  document.getElementById("spikes").innerHTML = recentSpikes.length
+    ? recentSpikes.map(d => `<div class="spike">Tick ${d[0]} — <b>${(d[1]/1000).toFixed(3)}ms</b> | ${d[2]}p ${d[3]}c ${d[4]}ej | +${(d[6]/1000).toFixed(1)}s</div>`).join("")
+    : "<div style='color:#666'>No spikes above threshold</div>";
+}
+
+function drawChart(ctx, canvas, data, colIdx, valFn, unit, thresholds) {
+  const w = canvas.width, h = canvas.height, n = data.length;
+  const pad = 40, gw = w - pad*2, gh = h - 30;
+  ctx.clearRect(0, 0, w, h);
+  const vals = data.map(valFn);
+  const maxV = Math.max(thresholds.reduce((m,t) => Math.max(m, t.v*1.2), 0), ...vals) || 1;
+  // Grid
+  ctx.strokeStyle = "#333"; ctx.lineWidth = 1;
+  for (let y = 0; y <= 4; y++) {
+    const yy = 10 + gh - (y/4)*gh;
+    ctx.beginPath(); ctx.moveTo(pad, yy); ctx.lineTo(pad+gw, yy); ctx.stroke();
+    ctx.fillStyle = "#666"; ctx.textAlign = "right"; ctx.font = "10px monospace";
+    ctx.fillText((maxV*y/4).toFixed(1)+unit, pad-4, yy+3);
+  }
+  // Thresholds
+  for (const t of thresholds) {
+    const yy = 10 + gh - (t.v/maxV)*gh;
+    ctx.strokeStyle = t.color; ctx.setLineDash([4,4]); ctx.beginPath();
+    ctx.moveTo(pad, yy); ctx.lineTo(pad+gw, yy); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = t.color; ctx.textAlign = "left"; ctx.font = "10px monospace";
+    ctx.fillText(t.label, pad+gw+4, yy+3);
+  }
+  // Data
+  const step = Math.max(1, Math.floor(n / gw));
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let i = 0; i < n; i += step) {
+    const x = pad + (i/n)*gw;
+    const y = 10 + gh - (vals[i]/maxV)*gh;
+    const isSpiked = vals[i] > (thresholds[0]?.v || Infinity);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = "#0f0"; ctx.stroke();
+  // Spike dots
+  const spikeV = thresholds[0]?.v || Infinity;
+  ctx.fillStyle = "#f44";
+  for (let i = 0; i < n; i += step) {
+    if (vals[i] > spikeV) {
+      const x = pad + (i/n)*gw, y = 10 + gh - (vals[i]/maxV)*gh;
+      ctx.beginPath(); ctx.arc(x, y, 2, 0, Math.PI*2); ctx.fill();
+    }
+  }
+}
+
+fetchData();
+setInterval(() => { if (document.getElementById("autoRefresh").checked) fetchData(); }, 1000);
+</script></body></html>"##;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1364,6 +1577,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let prev = room.last_tick_us.load(Ordering::Relaxed);
                     let smoothed = if prev == 0 { elapsed_us } else { (prev * 9 + elapsed_us) / 10 };
                     room.last_tick_us.store(smoothed, Ordering::Relaxed);
+                    room.peak_tick_us.fetch_max(elapsed_us, Ordering::Relaxed);
+                    // Log tick sample for /debug dashboard
+                    if let Some(log) = TICK_LOG.get() {
+                        let world = room.world.lock().unwrap();
+                        let players = world.players.len() as u16;
+                        let cells: u16 = world.players.values().map(|p| p.cells.len() as u16).sum();
+                        let ejected = world.ejected.len() as u16;
+                        let mem_kb = process_rss_kb();
+                        let tick = room.tick_count.load(Ordering::Relaxed);
+                        drop(world);
+                        log.push(tick, elapsed_us, players, cells, ejected, mem_kb);
+                    }
                     reap_stale_clients(room, &tick_sessions);
                 }
             }
@@ -1406,7 +1631,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let html = include_str!("../index.html")
         .replace("__CERT_HASH__", &cert_hash)
         .replace("__WT_PORT__", &wt_port.to_string());
-    let app = Router::new().route("/", get(move || async move { Html(html) }));
+    TICK_LOG.get_or_init(TickLog::new);
+    let app = Router::new()
+        .route("/", get(move || async move { Html(html) }))
+        .route("/debug", get(|| async { Html(DEBUG_HTML) }))
+        .route("/debug/data", get(|| async {
+            let json = TICK_LOG.get().map(|l| l.to_json()).unwrap_or_else(|| "[]".to_string());
+            ([(axum::http::header::CONTENT_TYPE, "application/json")], json)
+        }));
 
     let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert_file, &key_file).await?;
     let https_addr: std::net::SocketAddr = format!("0.0.0.0:{http_port}").parse()?;
@@ -1485,7 +1717,7 @@ async fn handle_client(
                 room.clients.lock().unwrap().insert(old_id, ClientHandle {
                     snap_tx: snap_watch_tx, rewind_ticks: 0.0,
                     last_active_tick: tick_now, dgram_count: 0, rate_window_tick: tick_now,
-                    killed_by: None,
+                    killed_by: None, spectate_pos: None,
                 });
             }
             // Reconnection: merge all cells into one
@@ -1550,7 +1782,7 @@ async fn handle_client(
             room.clients.lock().unwrap().insert(id, ClientHandle {
                 snap_tx: snap_watch_tx, rewind_ticks: 0.0,
                 last_active_tick: tick_now, dgram_count: 0, rate_window_tick: tick_now,
-                killed_by: None,
+                killed_by: None, spectate_pos: None,
             });
         }
         (id, room, player_name, format!("!id:{id}:{token}\n"))

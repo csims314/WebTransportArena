@@ -29,6 +29,31 @@
       background: #eee; border: 1px solid #ccc; border-radius: 3px;
       padding: 1px 5px; font-family: monospace; font-size: 11px;
     }
+    .theme-toggle {
+      position: absolute; top: 16px; right: 16px; display: flex; align-items: center;
+      gap: 8px; cursor: pointer; user-select: none; font-size: 13px; color: #666;
+    }
+    .theme-toggle .track {
+      width: 40px; height: 22px; border-radius: 11px; background: #ccc;
+      position: relative; transition: background 0.2s;
+    }
+    .theme-toggle .track .thumb {
+      width: 18px; height: 18px; border-radius: 50%; background: #fff;
+      position: absolute; top: 2px; left: 2px; transition: left 0.2s;
+    }
+    .theme-toggle.on .track { background: #4CAF50; }
+    .theme-toggle.on .track .thumb { left: 20px; }
+    /* Dark lobby */
+    body.dark #lobby { background: #1a1a2e; }
+    body.dark #lobby h1 { color: #e0e0e0; }
+    body.dark #lobby p { color: #999; }
+    body.dark #lobby input {
+      background: #2a2a3e; border-color: #444; color: #e0e0e0;
+    }
+    body.dark #lobby input::placeholder { color: #777; }
+    body.dark #lobby .hint { color: #777; }
+    body.dark #lobby .hint kbd { background: #333; border-color: #555; color: #aaa; }
+    body.dark .theme-toggle { color: #999; }
     #death {
       position: absolute; inset: 0; display: none; flex-direction: column;
       align-items: center; justify-content: center;
@@ -57,6 +82,10 @@
   <div id="status"></div>
 
   <div id="lobby">
+    <div class="theme-toggle" id="themeToggle" onclick="toggleTheme()">
+      <span>Dark</span>
+      <div class="track"><div class="thumb"></div></div>
+    </div>
     <h1>Agar.io</h1>
     <p>Move with mouse | Space to split | W to eject mass</p>
     <input id="nameInput" placeholder="Your name" autocomplete="off" autofocus>
@@ -97,6 +126,19 @@
     // Entity type tags (must match server)
     const E_END = 0, E_CELL = 1, E_EJECTED = 4, E_VIRUS = 5, E_LEADER = 6, E_SELF = 7, E_STATS = 8;
 
+    // --- Theme ---
+    let darkMode = localStorage.getItem("darkMode") === "true";
+    function applyTheme() {
+      document.body.classList.toggle("dark", darkMode);
+      document.getElementById("themeToggle").classList.toggle("on", darkMode);
+    }
+    function toggleTheme() {
+      darkMode = !darkMode;
+      localStorage.setItem("darkMode", darkMode);
+      applyTheme();
+    }
+    applyTheme();
+
     // --- State ---
     let myId = null, myName = "", sessionToken = null;
     let alive = true, peakMass = 0, lastMass = 0, deathTime = 0;
@@ -125,7 +167,7 @@
     let leaderboard = []; // [{id, mass}]
 
     // Server stats
-    let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0};
+    let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0};
 
     // Kill feed
     const killFeed = []; // [{text, color, time}]
@@ -134,9 +176,8 @@
     // Self-state from snapshot
     let selfState = null; // {id, lastInputSeq, cellCount}
 
-    // Predicted own cells (with display smoothing and per-tick velocity)
-    let myCells = []; // [{x, y, vx, vy, mass, radius, displayX, displayY}]
-    let lastPredictTime = performance.now();
+    // Predicted own cells (prediction runs at display rate in render loop)
+    let myCells = []; // [{x, y, errX, errY, mass, radius}]
     const inputBuffer = []; // [{seq, dirX, dirY, mask}]
     const inputSendTimes = new Map();
 
@@ -169,7 +210,9 @@
     function massToRadius(m) { return Math.sqrt(m) * RADIUS_FACTOR; }
 
     // Move cells toward a target point (must match server logic exactly)
-    function moveCellsToTarget(cells, dirX, dirY) {
+    // scale=1.0 for a full tick, <1.0 for fractional frame-rate-independent prediction
+    function moveCellsToTarget(cells, dirX, dirY, scale) {
+      if (scale === undefined) scale = 1.0;
       if (cells.length === 0) return;
       let totalMass = 0, cx = 0, cy = 0;
       for (const c of cells) { cx += c.x * c.mass; cy += c.y * c.mass; totalMass += c.mass; }
@@ -184,7 +227,7 @@
         const dist = Math.sqrt(dx * dx + dy * dy);
         if (dist > 1) {
           const maxSpd = 6.6 * Math.pow(c.mass, -0.15);
-          const spd = maxSpd * Math.min(dist / CURSOR_DISTANCE, 1.0);
+          const spd = maxSpd * Math.min(dist / CURSOR_DISTANCE, 1.0) * scale;
           c.x = clamp(c.x + (dx / dist) * spd, c.radius, MAP_W - c.radius);
           c.y = clamp(c.y + (dy / dist) * spd, c.radius, MAP_H - c.radius);
         }
@@ -285,6 +328,14 @@
       return dx * dx + dy * dy < (TOUCH_BTN_R + 10) * (TOUCH_BTN_R + 10);
     }
 
+    canvas.addEventListener("click", (e) => {
+      // Debug dashboard link in HUD
+      const hx = 10, hy = canvas.height - 144;
+      if (e.clientX >= hx && e.clientX <= hx + 190 && e.clientY >= hy + 94 && e.clientY <= hy + 112) {
+        window.open("/debug", "_blank");
+      }
+    });
+
     canvas.addEventListener("touchstart", (e) => {
       e.preventDefault();
       updateTouchBtnPositions();
@@ -363,13 +414,7 @@
         inputBuffer.push({seq: inputSeq, dirX: targetDirX, dirY: targetDirY, mask: actions});
         inputSendTimes.set(inputSeq, performance.now());
 
-        // Local prediction for own cells (track velocity for inter-tick extrapolation)
-        lastPredictTime = performance.now();
-        if (alive && myCells.length > 0) {
-          for (const c of myCells) { c._px = c.x; c._py = c.y; }
-          moveCellsToTarget(myCells, targetDirX, targetDirY);
-          for (const c of myCells) { c.vx = c.x - c._px; c.vy = c.y - c._py; }
-        }
+        // Prediction now runs in render() at display rate — not here
 
         while (inputBuffer.length > 200) inputBuffer.shift();
         for (const [s] of inputSendTimes) { if (s < inputSeq - 200) inputSendTimes.delete(s); }
@@ -435,7 +480,10 @@
           const playerCount = view.getUint16(off, true); off += 2;
           const budgetBps = view.getUint16(off, true); off += 2; // basis points (0.01%)
           const memKb = view.getUint32(off, true); off += 4;
-          serverStats = {tickUs, players: playerCount, budgetPct: budgetBps / 100, memKb};
+          const peakUs = view.getUint32(off, true); off += 4;
+          const cellCount = view.getUint16(off, true); off += 2;
+          const ejectedCount = view.getUint16(off, true); off += 2;
+          serverStats = {tickUs, players: playerCount, budgetPct: budgetBps / 100, memKb, peakUs, cells: cellCount, ejected: ejectedCount};
         } else {
           off += count * perEntity; // skip unknown
         }
@@ -489,23 +537,23 @@
       // Update leaderboard
       if (snap.leaders.length > 0) leaderboard = snap.leaders;
 
-      // Self-state reconciliation
-      if (snap.self_state) {
+      // Self-state reconciliation (skip until we know our ID)
+      if (snap.self_state && myId !== null) {
         selfState = snap.self_state;
         const serverCells = snap.cells.filter(c => c.owner === myId);
         if (serverCells.length > 0) {
           alive = true;
           deathTime = 0;
 
-          // Save display positions by cellId for smooth continuity
-          const oldDisplayMap = new Map();
+          // Save old predicted positions for error decay
+          const oldPos = new Map();
           for (const c of myCells) {
-            oldDisplayMap.set(c.cellId, { displayX: c.displayX ?? c.x, displayY: c.displayY ?? c.y });
+            oldPos.set(c.cellId, { x: c.x, y: c.y, errX: c.errX || 0, errY: c.errY || 0 });
           }
 
           // Rebuild from server state
           myCells = serverCells.map(c => ({
-            x: c.x, y: c.y,
+            x: c.x, y: c.y, errX: 0, errY: 0,
             mass: c.radius * c.radius / (RADIUS_FACTOR * RADIUS_FACTOR),
             radius: c.radius, color: c.color, cellId: c.cellId
           }));
@@ -517,10 +565,13 @@
             moveCellsToTarget(myCells, inp.dirX, inp.dirY);
           }
 
-          // Restore display positions (exponential smoothing in render chases new predicted pos)
+          // Error decay: absorb reconciliation correction as decaying offset
           for (const c of myCells) {
-            const old = oldDisplayMap.get(c.cellId);
-            if (old) { c.displayX = old.displayX; c.displayY = old.displayY; }
+            const old = oldPos.get(c.cellId);
+            if (old) {
+              c.errX = old.errX + (old.x - c.x);
+              c.errY = old.errY + (old.y - c.y);
+            }
           }
 
           const total = myCells.reduce((s, c) => s + c.mass, 0);
@@ -535,11 +586,6 @@
             deathTime = now;
           }
           // Camera follows killer's view (server sends killer's cam position)
-          // Show death screen after spectate duration
-          if (deathTime > 0 && now - deathTime > SPECTATE_DURATION) {
-            showDeath();
-            deathTime = 0; // only show once
-          }
         }
 
         // RTT
@@ -594,7 +640,7 @@
     // --- Rendering ---
 
     function drawGrid() {
-      ctx.strokeStyle = "#c8c8c8";
+      ctx.strokeStyle = darkMode ? "#2a2a40" : "#c8c8c8";
       ctx.lineWidth = 1;
       ctx.beginPath();
       // Compute visible grid range in game coords
@@ -621,8 +667,8 @@
       ctx.save();
       ctx.translate(canvas.width / 2, canvas.height / 2);
       ctx.scale(zoom, zoom);
-      ctx.translate(-camX, -camY);
-      ctx.strokeStyle = "#333333";
+      ctx.translate(-Math.round(camX * zoom) / zoom, -Math.round(camY * zoom) / zoom);
+      ctx.strokeStyle = darkMode ? "#555" : "#333333";
       ctx.lineWidth = 8;
       ctx.strokeRect(0, 0, MAP_W, MAP_H);
       ctx.restore();
@@ -832,25 +878,31 @@
       ctx.globalAlpha = 1.0;
     }
 
-    function drawHUD() {
+    function drawHUD(dt) {
       const loss = packetCount > 0 ? (lostPackets / (packetCount + lostPackets) * 100) : 0;
-      const x = 10, y = canvas.height - 100;
+      const fps = dt > 0 ? Math.round(1000 / dt) : 0;
+      const x = 10, y = canvas.height - 144;
       ctx.fillStyle = "rgba(0,0,0,0.4)";
       ctx.beginPath();
-      ctx.roundRect(x, y, 160, 88, 4);
+      ctx.roundRect(x, y, 190, 132, 4);
       ctx.fill();
       ctx.font = "11px monospace"; ctx.textAlign = "left";
       ctx.fillStyle = "#0f0";
-      ctx.fillText(`RTT: ${Math.round(smoothRtt)}ms`, x + 8, y + 16);
-      ctx.fillText(`Loss: ${loss.toFixed(1)}%`, x + 8, y + 30);
-      ctx.fillText(`Interp: ${Math.round(interpDelay)}ms`, x + 8, y + 44);
+      ctx.fillText(`FPS: ${fps} | RTT: ${Math.round(smoothRtt)}ms`, x + 8, y + 16);
+      ctx.fillText(`Loss: ${loss.toFixed(1)}% | Interp: ${Math.round(interpDelay)}ms`, x + 8, y + 30);
       // Server stats
       const bp = serverStats.budgetPct;
       ctx.fillStyle = bp > 80 ? "#f44" : bp > 50 ? "#ff0" : "#0f0";
-      ctx.fillText(`Srv: ${bp.toFixed(1)}% ${(serverStats.tickUs / 1000).toFixed(3)}ms`, x + 8, y + 60);
+      ctx.fillText(`Tick: ${(serverStats.tickUs / 1000).toFixed(3)}ms (${bp.toFixed(1)}%)`, x + 8, y + 46);
+      const peakMs = (serverStats.peakUs / 1000).toFixed(3);
+      ctx.fillStyle = serverStats.peakUs > 40000 ? "#f44" : serverStats.peakUs > 25000 ? "#ff0" : "#0f0";
+      ctx.fillText(`Peak: ${peakMs}ms`, x + 8, y + 60);
       ctx.fillStyle = "#0f0";
+      ctx.fillText(`Cells: ${serverStats.cells} | Eject: ${serverStats.ejected}`, x + 8, y + 76);
       const memStr = serverStats.memKb > 1024 ? `${(serverStats.memKb / 1024).toFixed(1)}MB` : `${serverStats.memKb}KB`;
-      ctx.fillText(`${serverStats.players}p | ${memStr}`, x + 8, y + 74);
+      ctx.fillText(`${serverStats.players}p | ${memStr}`, x + 8, y + 90);
+      ctx.fillStyle = "#4af";
+      ctx.fillText(`[Debug Dashboard]`, x + 8, y + 106);
     }
 
     function drawScore() {
@@ -874,13 +926,32 @@
       const camAlpha = 1 - Math.pow(0.5, dt / 40);
       const zoomAlpha = 1 - Math.pow(0.5, dt / 80);
 
+      // Frame-rate-independent prediction + error decay
+      if (alive && myCells.length > 0) {
+        moveCellsToTarget(myCells, targetDirX, targetDirY, dt / TICK_MS);
+        // Decay reconciliation error (100ms halflife)
+        const errDecay = Math.pow(0.5, dt / 100);
+        let totalMass = 0, cx = 0, cy = 0;
+        for (const c of myCells) {
+          c.errX = (c.errX || 0) * errDecay;
+          c.errY = (c.errY || 0) * errDecay;
+          // Snap error to zero when negligible
+          if (Math.abs(c.errX) < 0.01) c.errX = 0;
+          if (Math.abs(c.errY) < 0.01) c.errY = 0;
+          // Display = predicted + decaying error
+          const dx = c.x + c.errX, dy = c.y + c.errY;
+          cx += dx * c.mass; cy += dy * c.mass; totalMass += c.mass;
+        }
+        if (totalMass > 0) { targetCamX = cx / totalMass; targetCamY = cy / totalMass; }
+      }
+
       // Smooth camera (frame-rate-independent)
       camX += (targetCamX - camX) * camAlpha;
       camY += (targetCamY - camY) * camAlpha;
       zoom += (targetZoom - zoom) * zoomAlpha;
 
       // Clear
-      ctx.fillStyle = "#f2fbf2";
+      ctx.fillStyle = darkMode ? "#1a1a2e" : "#f2fbf2";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
 
       // Grid (screen space, not transformed)
@@ -896,7 +967,7 @@
       ctx.save();
       ctx.translate(canvas.width / 2, canvas.height / 2);
       ctx.scale(zoom, zoom);
-      ctx.translate(-camX, -camY);
+      ctx.translate(-Math.round(camX * zoom) / zoom, -Math.round(camY * zoom) / zoom);
 
       // Latest snapshot for ejected mass and viruses
       const latest = interpBuffer.length > 0 ? interpBuffer[interpBuffer.length - 1] : null;
@@ -951,20 +1022,16 @@
         }
       }
 
-      // Draw own cells (velocity-extrapolated target + exponential smoothing)
+      // Draw own cells (predicted + error offset for smooth reconciliation)
       if (alive && myCells.length > 0) {
-        const ownAlpha = 1 - Math.pow(0.5, dt / 30);
-        const tickElapsed = clamp((now - lastPredictTime) / TICK_MS, 0, 2);
         const sorted = [...myCells].sort((a, b) => a.radius - b.radius);
         for (const c of sorted) {
-          const extX = c.x + (c.vx ?? 0) * tickElapsed;
-          const extY = c.y + (c.vy ?? 0) * tickElapsed;
-          c.displayX = (c.displayX ?? extX) + (extX - (c.displayX ?? extX)) * ownAlpha;
-          c.displayY = (c.displayY ?? extY) + (extY - (c.displayY ?? extY)) * ownAlpha;
-          drawCell(c.displayX, c.displayY, c.radius, c.color, null, false, c.cellId, wobbleTime);
+          const dx = c.x + (c.errX || 0), dy = c.y + (c.errY || 0);
+          drawCell(dx, dy, c.radius, c.color, null, false, c.cellId, wobbleTime);
         }
         // Names on own cells (separate pass)
         for (const c of sorted) {
+          const dx = c.x + (c.errX || 0), dy = c.y + (c.errY || 0);
           const screenR = c.radius * zoom;
           if (screenR > 20) {
             const fontSize = Math.max(12, c.radius * 0.4);
@@ -973,9 +1040,9 @@
             ctx.textBaseline = "middle";
             ctx.lineWidth = 3;
             ctx.strokeStyle = "#000";
-            ctx.strokeText(myName, c.displayX, c.displayY);
+            ctx.strokeText(myName, dx, dy);
             ctx.fillStyle = "#fff";
-            ctx.fillText(myName, c.displayX, c.displayY);
+            ctx.fillText(myName, dx, dy);
           }
         }
       }
@@ -987,8 +1054,14 @@
       drawLeaderboard();
       drawMinimap();
       drawScore();
-      drawHUD();
+      drawHUD(dt);
       drawTouchButtons();
+
+      // Spectate timer: show death screen after spectate duration (checked per-frame, not per-snapshot)
+      if (!alive && deathTime > 0 && now - deathTime > SPECTATE_DURATION) {
+        showDeath();
+        deathTime = 0;
+      }
 
       requestAnimationFrame(render);
     }
@@ -1017,7 +1090,7 @@
         while (true) {
           const {value, done} = await reader.read();
           if (done) break;
-          onSnapshot(value);
+          try { onSnapshot(value); } catch (e) { console.error("Snapshot parse error:", e); }
         }
       } catch (e) { /* closed */ }
     }
@@ -1152,24 +1225,35 @@
       const room = document.getElementById("roomInput").value.trim() || "default";
       myName = document.getElementById("nameInput").value.trim() || "Player";
       document.getElementById("lobby").style.display = "none";
+      resetGameState();
+      main(room);
+    }
+
+    function resetGameState() {
       alive = true;
       peakMass = 0;
       lastMass = 0;
+      deathTime = 0;
       myCells = [];
-      main(room);
+      myId = null;
+      selfState = null;
+      inputBuffer.length = 0;
+      inputSeq = 0;
+      lastProcessedTick = 0;
+      lastSnapTick = 0;
+      sessionToken = null;
+      interpBuffer.length = 0;
+      clockOffset = null;
+      smoothRtt = 0;
+      lastSnapTime = 0;
+      cellVisuals.clear();
+      wobblePhases.clear();
+      inputSendTimes.clear();
     }
 
     document.getElementById("playAgainBtn").addEventListener("click", () => {
       document.getElementById("death").style.display = "none";
-      alive = true;
-      peakMass = 0;
-      lastMass = 0;
-      myCells = [];
-      inputBuffer.length = 0;
-      lastProcessedTick = 0;
-      sessionToken = null;
-      interpBuffer.length = 0;
-      clockOffset = null;
+      resetGameState();
       // Close existing connection — main() reconnect loop will start a fresh one
       if (activeTransport) {
         activeTransport.close();

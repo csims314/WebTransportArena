@@ -47,11 +47,19 @@ These are the most common mistakes when implementing this project. Read carefull
 
 15. **The `occluded()` check for ejected mass is an optimization, not required for correctness.** If you skip it in early phases, the game still works -- you can add it later for bandwidth savings.
 
+16. **Client `moveCellsToTarget` must hardcode `6.6` for BASE_SPEED, matching the server constant.** If the client uses a different speed value, prediction will drift and reconciliation will produce visible jitter.
+
+17. **Bot personality is assigned at spawn using weighted random, NOT uniform.** The distribution is: 35% Grazer (0), 15% Hunter (1), 35% Opportunist (2), 15% Coward (3). Using `rand_f32()` thresholds: `< 0.35` = Grazer, `< 0.50` = Hunter, `< 0.85` = Opportunist, else Coward.
+
+18. **The client movement smoothing system has three independent layers that ALL must be present.** Removing any single layer noticeably degrades visual smoothness. See the dedicated "Client Movement Smoothing System" section for full details. This is the most important visual system in the client.
+
+19. **`moveCellsToTarget` accepts an optional `scale` parameter for fractional-tick prediction.** When called from `render()` at 60fps, pass `dt / TICK_MS` as scale. When called for input replay during reconciliation, omit the parameter (defaults to 1.0 for a full tick). The 20Hz `setInterval` only sends datagrams -- it does NOT run prediction.
+
 ---
 
 ## Overview
 
-A multiplayer agar.io clone built on WebTransport (HTTP/3 + QUIC). Rust server, vanilla JS client, no frameworks. Players control circular cells on a 5000x5000 map, eat pellets and smaller players to grow, split, eject mass, and compete for the leaderboard. 20 AI bots fill each room.
+A multiplayer agar.io clone built on WebTransport (HTTP/3 + QUIC). Rust server, vanilla JS client, no frameworks. Players control circular cells on a 5000x5000 map, eat pellets and smaller players to grow, split, eject mass, and compete for the leaderboard. 40 AI bots with four distinct personality types fill each room.
 
 This PRD documents the **complete current implementation** and serves as a blueprint to recreate the project from scratch.
 
@@ -62,8 +70,8 @@ This PRD documents the **complete current implementation** and serves as a bluep
 ```
 Cargo.toml          # Binary name: webtransport-chat
 Cargo.lock          # Pinned dependency versions
-src/main.rs         # Entire server: game loop, networking, room management (~1634 lines)
-index.html          # Entire client: rendering, prediction, interpolation, input, UI (~1178 lines, inline JS)
+src/main.rs         # Entire server: game loop, networking, room management, debug dashboard (~1934 lines)
+index.html          # Entire client: rendering, prediction, interpolation, input, UI (~1201 lines, inline JS)
 Dockerfile          # Multi-stage build: rust:1.94-slim builder -> debian:bookworm-slim runtime
 deploy.sh           # Production deploy script (Docker cross-compile + upload to GCE VM)
 README.md           # User-facing readme
@@ -103,7 +111,7 @@ rustls = "0.23"
 |---|---|---|
 | `wtransport` | 0.6 | WebTransport/QUIC endpoint, datagrams, bidirectional streams, self-signed cert identity |
 | `tokio` | 1 (full) | Async runtime, timers, `broadcast` and `watch` channels, `Mutex`, task spawning |
-| `axum` | 0.8 | HTTP routing for serving the HTML page |
+| `axum` | 0.8 | HTTP routing for serving the HTML page and debug dashboard |
 | `axum-server` | 0.7 (tls-rustls) | TLS-enabled HTTPS server using the same self-signed cert |
 | `rustls` | 0.23 | TLS crypto provider (ring backend); must call `ring::default_provider().install_default()` at startup |
 | `sha2` | 0.10 | SHA-256 hash of DER cert bytes for client cert pinning |
@@ -127,6 +135,12 @@ rustls = "0.23"
 
 ### Server Constants (main.rs)
 
+#### Tick Profiling
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `TICK_LOG_CAP` | `1200` | Ring buffer capacity for tick samples (60 seconds at 20Hz) |
+
 #### Core Simulation
 
 | Constant | Value | Description |
@@ -137,7 +151,7 @@ rustls = "0.23"
 | `START_MASS` | `10.0` | Initial mass for new players |
 | `MAX_CELLS` | `16` | Max cells per player |
 | `RADIUS_FACTOR` | `5.0` | `radius = sqrt(mass) * RADIUS_FACTOR` |
-| `BASE_SPEED` | `4.4` | Base movement speed (units/tick) |
+| `BASE_SPEED` | `6.6` | Base movement speed (units/tick), 1.5x the original 4.4 |
 | `SPEED_EXPONENT` | `-0.15` | `speed = BASE_SPEED * mass^SPEED_EXPONENT` |
 | `CURSOR_DISTANCE` | `200.0` | Virtual cursor distance from center of mass |
 
@@ -215,23 +229,19 @@ rustls = "0.23"
 
 | Constant | Value | Description |
 |----------|-------|-------------|
-| `MIN_PLAYERS` | `20` | Target player count (bots fill to this) |
-| `BOT_WANDER_TICKS` | `60` | Base wander duration before direction change |
-| `BOT_PELLET_RANGE` | `200.0` | Range to seek pellets |
-| `BOT_FLEE_RANGE` | `300.0` | Range to flee from larger cells |
-| `BOT_CHASE_RANGE` | `250.0` | Range to chase smaller player cells |
+| `MIN_PLAYERS` | `40` | Target player count (bots fill to this number) |
 
 #### Snapshot Entity Type Tags
 
-| Tag | Value | Description |
-|-----|-------|-------------|
-| `ENTITY_END` | `0` | Terminates the snapshot |
-| `ENTITY_PLAYER_CELL` | `1` | Player cell (19 bytes each) |
-| `ENTITY_EJECTED` | `4` | Ejected mass (13 bytes each) |
-| `ENTITY_VIRUS` | `5` | Virus (8 bytes each) |
-| `ENTITY_LEADERBOARD` | `6` | Leaderboard entry (6 bytes each) |
-| `ENTITY_SELF_STATE` | `7` | Self-state (8 bytes, always 1 entry) |
-| `ENTITY_SERVER_STATS` | `8` | Server stats (12 bytes, always 1 entry) |
+| Tag | Value | Per-entity bytes | Description |
+|-----|-------|------------------|-------------|
+| `ENTITY_END` | `0` | -- | Terminates the snapshot |
+| `ENTITY_PLAYER_CELL` | `1` | 19 | Player cell: `[u16 owner, u16 cell_id, f32 x, f32 y, f32 radius, u8 color]` |
+| `ENTITY_EJECTED` | `4` | 13 | Ejected mass: `[f32 x, f32 y, f32 radius, u8 color]` |
+| `ENTITY_VIRUS` | `5` | 8 | Virus: `[f32 x, f32 y]` |
+| `ENTITY_LEADERBOARD` | `6` | 6 | Leaderboard entry: `[u16 id, f32 mass]` |
+| `ENTITY_SELF_STATE` | `7` | 8 | Self-state: `[u16 id, u32 last_input_seq, u16 cell_count]` |
+| `ENTITY_SERVER_STATS` | `8` | 20 | Server stats: `[u32 tick_us, u16 player_count, u16 budget_bps, u32 mem_kb, u32 peak_tick_us, u16 cell_count, u16 ejected_count]` |
 
 #### Bot Names
 
@@ -242,6 +252,59 @@ const BOT_NAMES: &[&str] = &[
     "Snack", "Gulp", "Bloop", "Ooze", "Wiggles",
 ];
 ```
+
+#### Bot Personality System
+
+Bots are assigned one of four personalities at spawn using weighted random selection:
+
+| Personality | ID | Weight | Description |
+|------------|-----|--------|-------------|
+| Grazer | 0 | 35% | Passive pellet farmer, avoids conflict |
+| Hunter | 1 | 15% | Aggressive predator, chases players |
+| Opportunist | 2 | 35% | Balanced, context-sensitive behavior |
+| Coward | 3 | 15% | Survival-focused, hugs map edges |
+
+Assignment logic uses `rand_f32()` thresholds:
+```rust
+let roll = rand_f32();
+bot.personality = if roll < 0.35 { 0 } else if roll < 0.50 { 1 } else if roll < 0.85 { 2 } else { 3 };
+```
+
+Human players have `personality: 255`.
+
+**BotParams struct** -- each personality maps to a parameter set via `bot_params(personality)`:
+
+```rust
+struct BotParams {
+    flee_ratio: f32,       // how much bigger a threat must be to trigger flee
+    flee_range: f32,       // detection range for threats
+    chase_range: f32,      // detection range for prey
+    chase_ratio: f32,      // how much bigger bot must be to chase (1.1 = barely bigger)
+    chase_bots: bool,      // whether this personality chases other bots
+    split_chance: f32,     // probability of split-killing when in range
+    pellet_range: f32,     // pellet-seeking detection range
+    wander_min: u32,       // minimum ticks per wander direction
+    wander_max: u32,       // maximum ticks per wander direction
+    eject_chance: f32,     // probability of random W-key eject per AI cycle
+    edge_bias: f32,        // 0.0 = no bias, 0.6 = strongly prefer edges
+}
+```
+
+**Per-personality parameter values:**
+
+| Parameter | Grazer (0) | Hunter (1) | Opportunist (2) | Coward (3) |
+|-----------|-----------|------------|-----------------|------------|
+| `flee_ratio` | 1.05 | 1.5 | 1.2 | 1.0 |
+| `flee_range` | 400.0 | 200.0 | 300.0 | 500.0 |
+| `chase_range` | 100.0 | 400.0 | 250.0 | 80.0 |
+| `chase_ratio` | 1.5 | 1.1 | 1.3 | 1.1 |
+| `chase_bots` | false | true | true | false |
+| `split_chance` | 0.0 | 0.15 | 0.08 | 0.0 |
+| `pellet_range` | 350.0 | 150.0 | 200.0 | 250.0 |
+| `wander_min` | 80 | 15 | 40 | 100 |
+| `wander_max` | 140 | 40 | 80 | 200 |
+| `eject_chance` | 0.0 | 0.0 | 0.02 | 0.0 |
+| `edge_bias` | 0.0 | 0.0 | 0.0 | 0.6 |
 
 ### Client Constants (index.html)
 
@@ -257,13 +320,15 @@ const BOT_NAMES: &[&str] = &[
 | `INTERP_DELAY_MIN` | `50` | No |
 | `INTERP_DELAY_MAX` | `200` | No |
 | `EXTRAP_MAX_MS` | `150` | No (max extrapolation time) |
-| `SMOOTH_HALFLIFE_MS` | `60` | No (exponential smoothing halflife) |
+| `SMOOTH_HALFLIFE_MS` | `60` | No (exponential smoothing halflife for other players) |
 | `WOBBLE_POINTS` | `30` | No (boundary wobble vertices) |
 | `WOBBLE_AMP` | `0.06` | No (max displacement as fraction of radius) |
 | `WOBBLE_MIN_SCREEN_R` | `12` | No (min screen radius for wobble) |
 | `SPECTATE_DURATION` | `3000` | No (ms to spectate killer before death screen) |
 | `KILL_FEED_MAX` | `5` | No |
 | `KILL_FEED_DURATION` | `4000` | No (ms) |
+
+**Important**: The client's `moveCellsToTarget` function hardcodes `6.6` for the speed calculation (`const maxSpd = 6.6 * Math.pow(c.mass, -0.15)`), matching the server's `BASE_SPEED`. This is NOT a named constant but a literal in the function body.
 
 #### Client Color Arrays
 
@@ -288,6 +353,31 @@ const E_END = 0, E_CELL = 1, E_EJECTED = 4, E_VIRUS = 5, E_LEADER = 6, E_SELF = 
 ---
 
 ## Server Architecture (main.rs)
+
+### Tick Profiling System
+
+The server maintains a ring buffer of tick performance samples for the `/debug` dashboard:
+
+```rust
+const TICK_LOG_CAP: usize = 1200; // 60 seconds at 20Hz
+
+struct TickSample {
+    tick: u32,
+    duration_us: u32,
+    players: u16,
+    cells: u16,
+    ejected: u16,
+    mem_kb: u32,
+    wall_ms: u64, // milliseconds since server start
+}
+
+struct TickLog {
+    samples: Mutex<Vec<TickSample>>,
+    start: std::time::Instant,
+}
+```
+
+The `TickLog` is stored in a `static TICK_LOG: OnceLock<TickLog>`. After each tick, a sample is pushed. The `to_json()` method serializes all samples as a JSON array of arrays: `[[tick, duration_us, players, cells, ejected, mem_kb, wall_ms], ...]`.
 
 ### Data Structures
 
@@ -328,11 +418,12 @@ struct Player {
     wander_dx: f32,         // current wander direction X
     wander_dy: f32,         // current wander direction Y
     ai_cooldown: u8,        // ticks until next AI re-evaluation
+    personality: u8,         // 0=Grazer, 1=Hunter, 2=Opportunist, 3=Coward, 255=human
 }
 ```
 
 Key methods:
-- `Player::new(name, color)` spawns a single cell at a random position with `START_MASS`.
+- `Player::new(name, color)` spawns a single cell at a random position with `START_MASS`. Sets `personality: 255` (human).
 - `Player::total_mass()` sums all cell masses.
 - `Player::center_of_mass()` returns mass-weighted average position of all cells.
 - `Player::zoom()` returns `(64.0 / total_mass).min(1.0).powf(0.4).clamp(0.05, 1.0)`.
@@ -433,6 +524,7 @@ struct Room {
     event_tx: broadcast::Sender<(u64, String)>,  // capacity 256
     tick_count: AtomicU32,
     last_tick_us: AtomicU32,    // smoothed tick duration in microseconds
+    peak_tick_us: AtomicU32,    // peak tick duration (reset every stats send)
 }
 ```
 
@@ -484,7 +576,7 @@ fn rand_f32() -> f32 {
 
 **Mass to radius:** `radius = sqrt(mass) * RADIUS_FACTOR`
 
-**Speed for mass:** `speed = BASE_SPEED * mass^SPEED_EXPONENT` = `4.4 * mass^(-0.15)`
+**Speed for mass:** `speed = BASE_SPEED * mass^SPEED_EXPONENT` = `6.6 * mass^(-0.15)`
 
 **Zoom level:** `zoom = (64.0 / total_mass).min(1.0).powf(0.4).clamp(0.05, 1.0)`
 
@@ -513,7 +605,7 @@ For each player:
      dx, dy = target - cell_position
      dist = length(dx, dy)
      if dist > 1.0:
-         max_speed = speed_for_mass(cell.mass)  // 4.4 * mass^(-0.15)
+         max_speed = speed_for_mass(cell.mass)  // 6.6 * mass^(-0.15)
          speed = max_speed * min(dist / CURSOR_DISTANCE, 1.0)
          cell.x += (dx / dist) * speed
          cell.y += (dy / dist) * speed
@@ -635,19 +727,43 @@ While `viruses.len() < VIRUS_COUNT`, spawn random viruses.
 #### Step 12: Bot Lifecycle
 
 - Count bots and total players.
-- While `players.len() < MIN_PLAYERS`: spawn bots with random names from `BOT_NAMES`, `is_bot = true`, random wander direction.
-- If `total > MIN_PLAYERS && bot_count > 0`: remove the smallest-mass bot.
+- While `players.len() < MIN_PLAYERS` (40): spawn bots with:
+  - Random name from `BOT_NAMES` (indexed by `bot_id % 15`).
+  - `is_bot = true`.
+  - Random personality via weighted roll (35% Grazer, 15% Hunter, 35% Opportunist, 15% Coward).
+  - Random initial wander direction (angle from `rand_f32() * TAU`).
+  - Wander ticks initialized from personality's `wander_min`/`wander_max` range.
+  - **Random starting mass from 10 to 500**: `bot.cells[0].mass = START_MASS + rand_f32() * 490.0`.
+  - Broadcast `!name:{bot_id}:{name}` event.
+- If `total > MIN_PLAYERS && bot_count > 0`: remove the smallest-mass bot (sends `!event:leave:{name}`).
 
 #### Step 13: Bot AI (runs every 5 ticks via `ai_cooldown`)
 
-Priority-based decision making for each bot:
+Each bot re-evaluates every 5 ticks (250ms). Between evaluations, the bot holds its current direction. This prevents oscillation.
 
-1. **Flee** (priority 1): If any nearby cell within `BOT_FLEE_RANGE` (300) has radius > `1.2 * bot_radius`, flee in the opposite direction. Accumulate flee vectors for all threats.
-2. **Chase** (priority 2): Find the nearest non-bot player cell within `BOT_CHASE_RANGE` (250) that the bot can eat (`bot_radius > target_radius * EAT_RATIO`). Move toward it. 5% chance to split if in range.
-3. **Seek pellet** (priority 3): Find the nearest pellet within `BOT_PELLET_RANGE` (200). Move toward it.
-4. **Wander** (priority 4): Move in a random direction for `BOT_WANDER_TICKS + random(20)` ticks, then pick a new direction.
+Before AI runs, the server collects two lookup tables:
+- `other_cells: Vec<(pid, x, y, radius, is_bot)>` -- all player cells.
+- `pellet_positions: Vec<(x, y)>` -- all pellet positions.
 
-Bot AI only re-evaluates every 5 ticks (`ai_cooldown`). Between evaluations, the bot holds its current direction. This prevents oscillation.
+**Priority-based decision making** using personality-specific `BotParams`:
+
+1. **Flee** (priority 1): If any nearby cell within `flee_range` has radius > `bot_radius * flee_ratio`, flee in the opposite direction. Accumulate flee vectors for all threats (multi-threat handling). If fleeing, set direction and skip remaining priorities.
+
+2. **Chase** (priority 2): Find the nearest cell within `chase_range` that the bot can eat (`bot_radius > target_radius * chase_ratio`). If `chase_bots` is false, skip bot targets. Move toward the target. If within split-kill range (`dist < SPLIT_LAUNCH_SPEED * SPLIT_LAUNCH_TICKS * 2.0`), `split_chance` probability to trigger split (action bit 0). **Hunter-specific**: when chasing, set `ai_cooldown = 10` (500ms) to hold chase direction longer. If chasing, set direction and skip remaining priorities.
+
+3. **Random eject** (between chase and pellet seek): If `eject_chance > 0.0` and bot mass > 200, roll for random eject (action bit 1). This is Opportunist-specific behavior simulating accidental W-taps.
+
+4. **Seek pellet** (priority 3): Find the nearest pellet within `pellet_range`. Move toward it.
+
+5. **Wander** (priority 4): When `wander_ticks` reaches 0, pick a new random direction. If `edge_bias > 0.0` (Coward personality), blend the random direction with a vector toward the nearest corner:
+   ```
+   edge_dx = if bx < MAP_W/2 then -1 else 1
+   edge_dy = if by < MAP_H/2 then -1 else 1
+   wx = wx * (1 - edge_bias) + edge_dx * edge_bias
+   ```
+   Normalize the blended vector. Set `wander_ticks` from personality's `wander_min`/`wander_max` range.
+
+6. **Spontaneous split while wandering**: Hunter (1) and Opportunist (2) personalities have a 1% chance per AI cycle to split while wandering.
 
 #### Step 14: Build Leaderboard (every 5 ticks, `tick % 5 == 3`)
 
@@ -664,7 +780,10 @@ For each connected client, build a binary snapshot (reusing a single `Vec<u8>` b
    - **Ejected mass**: within viewport AND not occluded by own large cells.
    - **Viruses**: within viewport.
 4. Serialize into the entity-type-length-value binary format (see Network Protocol section).
-5. Send via `watch::Sender` -- always-latest semantics.
+5. Include leaderboard entries (only when recomputed, every 5 ticks).
+6. Include self-state (always, 1 entry).
+7. Include server stats (every 10 ticks, `tick % 10 == 0`).
+8. Send via `watch::Sender` -- always-latest semantics.
 
 Occlusion check: skip ejected mass that is behind one of the client's own cells:
 ```
@@ -689,7 +808,9 @@ loop {
     // Tick all rooms
     for room in rooms.values() {
         tick_room(room);
-        // Smooth tick duration measurement
+        // Smooth tick duration measurement (EMA: prev * 9/10 + new * 1/10)
+        // Track peak tick duration (reset on stats send)
+        // Log tick sample for /debug dashboard
         // Reap stale clients
     }
 }
@@ -697,13 +818,26 @@ loop {
 
 The sleep is `TICK_MS / 2` (25ms) to allow catching up if a tick takes too long, capped at 3 catch-up ticks to prevent death spiral.
 
-Tick duration is measured and stored as a smoothed EMA: `smoothed = prev * 9/10 + new * 1/10`.
+Tick duration is measured and stored as a smoothed EMA: `smoothed = prev * 9/10 + new * 1/10`. Stored as `last_tick_us: AtomicU32` on the Room. Peak tick duration is tracked separately via `peak_tick_us: AtomicU32` with `fetch_max`, reset to 0 every time server stats are included in a snapshot.
 
 ### Stale Client Reaping
 
 `reap_stale_clients()` runs after each tick:
 1. Clients inactive for `CLIENT_TIMEOUT_TICKS` (200) are removed from `clients` map and their session gets `disconnected_tick` set.
 2. Sessions with `disconnected_tick` older than `RECONNECT_GRACE_TICKS` (600) are fully removed -- player removed from world, leave event sent.
+
+### Debug Dashboard (/debug)
+
+The server serves a performance debug dashboard at `GET /debug` as an inline HTML page (`DEBUG_HTML` constant in main.rs). It also exposes `GET /debug/data` as a JSON endpoint returning tick profiling data.
+
+**Dashboard features:**
+- **Stats bar**: avg tick time, peak (30s), player/cell/ejected counts, memory usage, spike count, uptime
+- **Tick duration chart**: canvas-rendered time series with configurable spike threshold (default 5ms) and 50ms budget line
+- **Entity count chart**: cells (green) and ejected mass (orange) time series
+- **Spike list**: scrollable list of ticks that exceeded the spike threshold
+- **Auto-refresh**: polls `/debug/data` every 1 second when enabled
+
+The `/debug/data` endpoint returns the `TickLog` as JSON: an array of 7-element arrays `[tick, duration_us, players, cells, ejected, mem_kb, wall_ms]`.
 
 ### Connection Handling (handle_client)
 
@@ -763,6 +897,16 @@ On disconnect:
 3. Abort datagram reader and writer tasks.
 4. Print disconnect message.
 
+### HTTPS Routes
+
+The axum server has three routes:
+
+| Route | Handler |
+|-------|---------|
+| `GET /` | Serves `index.html` with `__CERT_HASH__` and `__WT_PORT__` replaced |
+| `GET /debug` | Serves the inline debug dashboard HTML |
+| `GET /debug/data` | Returns tick profiling JSON (Content-Type: application/json) |
+
 ---
 
 ## Client Architecture (index.html)
@@ -784,6 +928,7 @@ On disconnect:
 - Lobby: centered flexbox, white background (`#f2fbf2`), green buttons (`#4CAF50`).
 - Death screen: centered flexbox, semi-transparent black overlay (`rgba(0,0,0,0.6)`), white text.
 - Status bar: fixed bottom center, semi-transparent black.
+- Meta viewport tag for mobile: `width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no`.
 
 ### State Variables
 
@@ -792,6 +937,7 @@ Key client state:
 ```javascript
 let myId = null, myName = "", sessionToken = null;
 let alive = true, peakMass = 0, lastMass = 0, deathTime = 0;
+const SPECTATE_DURATION = 3000; // ms to spectate killer before death screen
 let camX = MAP_W / 2, camY = MAP_H / 2, zoom = 1.0;
 let targetCamX = camX, targetCamY = camY, targetZoom = 1.0;
 let targetDirX = 0, targetDirY = 0;
@@ -801,18 +947,19 @@ const recentInputs = [];    // [{dirX, dirY, actions}] for redundancy
 const pellets = new Map();  // id -> {x, y, color} (from reliable stream)
 const nameCache = new Map(); // player_id -> name
 const interpBuffer = [];     // snapshot interpolation buffer
-let smoothRtt = 0, smoothInterval = TICK_MS, smoothJitter = 0;
+let smoothRtt = 0, lastSnapTime = 0, smoothInterval = TICK_MS, smoothJitter = 0;
 let interpDelay = 100, clockOffset = null;
 let lastProcessedTick = 0, packetCount = 0, lostPackets = 0;
 let leaderboard = [];        // [{id, mass}]
-let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0};
+let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0};
 const killFeed = [];         // [{text, color, time}]
 let selfState = null;        // {id, lastInputSeq, cellCount}
-let myCells = [];            // [{x, y, vx, vy, mass, radius, displayX, displayY, cellId, color}]
-const cellVisuals = new Map(); // cellId -> {x, y, radius, color, owner, tx, ty, tr, lastSeen}
-const wobblePhases = new Map(); // cellId -> Float32Array of phase/freq/amp triples
+let myCells = [];            // [{x, y, errX, errY, mass, radius, color, cellId}]
 const inputBuffer = [];      // [{seq, dirX, dirY, mask}]
 const inputSendTimes = new Map(); // seq -> timestamp
+const cellVisuals = new Map(); // cellId -> {x, y, radius, color, owner, tx, ty, tr, lastSeen}
+const wobblePhases = new Map(); // cellId -> Float32Array of phase/freq/amp triples
+let lastRenderTime = performance.now();
 ```
 
 ### Input Handling
@@ -857,7 +1004,7 @@ Touch processing:
 
 ### Input Sending (20 Hz)
 
-`setInterval` at `TICK_MS` (50ms):
+`setInterval` at `TICK_MS` (50ms). **IMPORTANT: This interval ONLY sends datagrams. It does NOT run prediction. Prediction runs in the render loop at display rate.**
 
 1. Increment `inputSeq`.
 2. Compute `actions = (actionFlags & 1) | (ejectHeld ? 2 : 0)`.
@@ -871,24 +1018,33 @@ Touch processing:
    ```
 7. Send via `dgWriter.write(data)`.
 8. Push to `inputBuffer` and `inputSendTimes` for prediction/RTT measurement.
-9. **Local prediction**: save previous positions, call `moveCellsToTarget(myCells, targetDirX, targetDirY)`, compute velocity per cell.
-10. Cap `inputBuffer` at 200 entries, prune old `inputSendTimes`.
+9. Cap `inputBuffer` at 200 entries, prune old `inputSendTimes`.
 
 ### Client-Side Prediction
 
-`moveCellsToTarget(cells, dirX, dirY)` replicates server movement exactly:
+`moveCellsToTarget(cells, dirX, dirY, scale)` replicates server movement. The `scale` parameter enables fractional-tick prediction:
 
 ```javascript
-function moveCellsToTarget(cells, dirX, dirY) {
+function moveCellsToTarget(cells, dirX, dirY, scale) {
+    if (scale === undefined) scale = 1.0;
+    if (cells.length === 0) return;
     // Compute center of mass
+    let totalMass = 0, cx = 0, cy = 0;
+    for (const c of cells) { cx += c.x * c.mass; cy += c.y * c.mass; totalMass += c.mass; }
+    if (totalMass < 0.01) return;
+    cx /= totalMass; cy /= totalMass;
     // Normalize direction
+    const dlen = Math.sqrt(dirX * dirX + dirY * dirY);
+    if (dlen < 0.01) return;
+    const ndx = dirX / dlen, ndy = dirY / dlen;
     // Target = center + normalized_dir * CURSOR_DISTANCE
+    const tx = cx + ndx * CURSOR_DISTANCE, ty = cy + ndy * CURSOR_DISTANCE;
     for (const c of cells) {
-        const dx = target.x - c.x, dy = target.y - c.y;
+        const dx = tx - c.x, dy = ty - c.y;
         const dist = Math.sqrt(dx * dx + dy * dy);
         if (dist > 1) {
-            const maxSpd = 4.4 * Math.pow(c.mass, -0.15);
-            const spd = maxSpd * Math.min(dist / CURSOR_DISTANCE, 1.0);
+            const maxSpd = 6.6 * Math.pow(c.mass, -0.15);  // hardcoded BASE_SPEED
+            const spd = maxSpd * Math.min(dist / CURSOR_DISTANCE, 1.0) * scale;
             c.x = clamp(c.x + (dx / dist) * spd, c.radius, MAP_W - c.radius);
             c.y = clamp(c.y + (dy / dist) * spd, c.radius, MAP_H - c.radius);
         }
@@ -914,17 +1070,7 @@ Returns: `{tick, camX, camY, zoom, cells, ejected, viruses, leaders, self_state}
 3. **Track packet loss**: if `tick > lastProcessedTick + 1`, count the gap as lost packets.
 4. **Update camera targets** from snapshot (`camX`, `camY`, `zoom`).
 5. **Update leaderboard** if new leaders present.
-6. **Self-state reconciliation**:
-   - Get server cells matching `myId`.
-   - If cells exist (alive):
-     - Save display positions by cellId for smooth continuity.
-     - Rebuild `myCells` from server state (recompute mass from radius).
-     - Replay unconfirmed inputs (discard inputs with `seq <= confirmed`).
-     - Restore display positions for exponential smoothing continuity.
-     - Update `lastMass` and `peakMass`.
-   - If `cellCount === 0` (dead):
-     - Set `alive = false`, clear `myCells`.
-     - Record `deathTime`. After `SPECTATE_DURATION` (3000ms), show death screen.
+6. **Self-state reconciliation** (see dedicated section below).
 7. **RTT measurement**: `smoothRtt = smoothRtt * 0.9 + (now - inputSendTimes[confirmed]) * 0.1`.
 8. **Adaptive interpolation delay**:
    ```javascript
@@ -948,6 +1094,157 @@ Given `renderTime = now - interpDelay`:
 3. If no bracket found, extrapolate from the two most recent snapshots (capped at `EXTRAP_MAX_MS`).
 4. If only one snapshot, use it directly (`t = 1`).
 
+---
+
+## Client Movement Smoothing System (CRITICAL)
+
+**This is the most important visual system in the client.** It has three independent layers that work together to produce smooth, jitter-free movement. ALL THREE LAYERS MUST BE PRESENT. Removing any single one degrades smoothness noticeably. This is the industry-standard approach used in games like Overwatch and Rocket League.
+
+### Layer 1: 60fps Frame-Rate-Independent Prediction
+
+**What it does**: Eliminates the 20Hz position staircase by running prediction every frame instead of every tick.
+
+**How it works**: `moveCellsToTarget` is called from `render()` (which runs via `requestAnimationFrame` at display rate, typically 60fps or higher) with `scale = dt / TICK_MS`. This means each frame advances the predicted position by a fraction of a full tick, proportional to the time elapsed since the last frame.
+
+**Critical detail**: The 20Hz `setInterval` only sends datagrams. It does NOT call `moveCellsToTarget` or update `myCells` positions. All prediction happens in the render loop.
+
+```javascript
+// In render():
+if (alive && myCells.length > 0) {
+    moveCellsToTarget(myCells, targetDirX, targetDirY, dt / TICK_MS);
+    // ... error decay follows
+}
+```
+
+When called during reconciliation (replaying unconfirmed inputs after a server snapshot), `scale` is omitted (defaults to 1.0 for a full tick):
+
+```javascript
+// In onSnapshot reconciliation:
+for (const inp of inputBuffer) {
+    moveCellsToTarget(myCells, inp.dirX, inp.dirY);  // no scale = full tick
+}
+```
+
+### Layer 2: Pixel-Snapped Camera Transform
+
+**What it does**: Eliminates sub-pixel anti-aliasing jitter on cell boundaries caused by fractional camera positions.
+
+**How it works**: The world transform uses `Math.round(camX * zoom) / zoom` to snap the camera to pixel boundaries before applying the transform.
+
+```javascript
+// In render():
+ctx.save();
+ctx.translate(canvas.width / 2, canvas.height / 2);
+ctx.scale(zoom, zoom);
+ctx.translate(-Math.round(camX * zoom) / zoom, -Math.round(camY * zoom) / zoom);
+```
+
+This also applies to the map border drawing, which uses its own transform:
+
+```javascript
+ctx.translate(-Math.round(camX * zoom) / zoom, -Math.round(camY * zoom) / zoom);
+```
+
+**Why it matters**: Without pixel snapping, the camera's sub-pixel position causes cell borders to render at slightly different sub-pixel offsets each frame. Canvas 2D anti-aliases these differently, producing a visible shimmer/jitter effect on cell edges even when the cell is not moving. This is especially noticeable on large cells with thick borders.
+
+### Layer 3: Reconciliation Error Decay
+
+**What it does**: Prevents the periodic micro-jumps that server reconciliation would otherwise cause every time a new snapshot arrives.
+
+**How it works**: On every server snapshot reconciliation, the difference between the old predicted position and the new reconciled position is stored as `errX`/`errY` per cell. The display position is `predicted + error`. The error decays exponentially with a 100ms halflife.
+
+**In onSnapshot (reconciliation)**:
+
+```javascript
+// 1. Save old predicted positions before reconciliation
+const oldPos = new Map();
+for (const c of myCells) {
+    oldPos.set(c.cellId, { x: c.x, y: c.y, errX: c.errX || 0, errY: c.errY || 0 });
+}
+
+// 2. Rebuild myCells from server state
+myCells = serverCells.map(c => ({
+    x: c.x, y: c.y, errX: 0, errY: 0,
+    mass: c.radius * c.radius / (RADIUS_FACTOR * RADIUS_FACTOR),
+    radius: c.radius, color: c.color, cellId: c.cellId
+}));
+
+// 3. Replay unconfirmed inputs (full tick scale, no scale parameter)
+const confirmed = snap.self_state.lastInputSeq;
+while (inputBuffer.length && inputBuffer[0].seq <= confirmed) inputBuffer.shift();
+for (const inp of inputBuffer) {
+    moveCellsToTarget(myCells, inp.dirX, inp.dirY);
+}
+
+// 4. Compute error: difference between where we were and where we should be
+for (const c of myCells) {
+    const old = oldPos.get(c.cellId);
+    if (old) {
+        c.errX = old.errX + (old.x - c.x);
+        c.errY = old.errY + (old.y - c.y);
+    }
+}
+```
+
+**In render() (error decay)**:
+
+```javascript
+// Decay reconciliation error (100ms halflife)
+const errDecay = Math.pow(0.5, dt / 100);
+let totalMass = 0, cx = 0, cy = 0;
+for (const c of myCells) {
+    c.errX = (c.errX || 0) * errDecay;
+    c.errY = (c.errY || 0) * errDecay;
+    // Snap error to zero when negligible
+    if (Math.abs(c.errX) < 0.01) c.errX = 0;
+    if (Math.abs(c.errY) < 0.01) c.errY = 0;
+    // Display position = predicted + decaying error
+    const dx = c.x + c.errX, dy = c.y + c.errY;
+    cx += dx * c.mass; cy += dy * c.mass; totalMass += c.mass;
+}
+// Camera targets the display position center of mass
+if (totalMass > 0) { targetCamX = cx / totalMass; targetCamY = cy / totalMass; }
+```
+
+**In render() (drawing own cells)**:
+
+```javascript
+for (const c of sorted) {
+    const dx = c.x + (c.errX || 0), dy = c.y + (c.errY || 0);
+    drawCell(dx, dy, c.radius, c.color, null, false, c.cellId, wobbleTime);
+}
+```
+
+### Camera Smoothing
+
+The camera targets the display position (predicted + error) center of mass, with frame-rate-independent 40ms halflife smoothing:
+
+```javascript
+const camAlpha = 1 - Math.pow(0.5, dt / 40);   // 40ms halflife
+const zoomAlpha = 1 - Math.pow(0.5, dt / 80);   // 80ms halflife
+camX += (targetCamX - camX) * camAlpha;
+camY += (targetCamY - camY) * camAlpha;
+zoom += (targetZoom - zoom) * zoomAlpha;
+```
+
+### Summary of Layer Interactions
+
+```
+Server snapshot arrives (20Hz):
+  -> Reconciliation: rebuild from server state, replay inputs, compute error
+  -> errX/errY captures the position correction
+
+render() runs every frame (60fps+):
+  -> Layer 1: moveCellsToTarget(myCells, dir, scale=dt/TICK_MS) -- advances prediction
+  -> Layer 3: errDecay = pow(0.5, dt/100) -- shrinks error toward zero
+  -> Display position = predicted (c.x, c.y) + decaying error (c.errX, c.errY)
+  -> Camera targets display position center of mass
+  -> Layer 2: pixel-snap camera in transform -- eliminates sub-pixel jitter
+  -> Draw own cells at display position (predicted + error)
+```
+
+---
+
 ### Rendering Pipeline
 
 `requestAnimationFrame` loop. Frame-rate-independent smoothing factors:
@@ -961,10 +1258,10 @@ const zoomAlpha = 1 - Math.pow(0.5, dt / 80);                     // 80ms halfli
 #### Draw Order
 
 1. **Clear**: fill with `#f2fbf2` (light green).
-2. **Grid** (screen space): lines every `GRID_SPACING` (40) game units, computed from visible range. Color `#c8c8c8`.
-3. **Map border** (own transform): `strokeRect(0, 0, MAP_W, MAP_H)`, color `#333333`, lineWidth 8.
+2. **Grid** (screen space): lines every `GRID_SPACING` (40) game units, computed from visible range. Color `#c8c8c8`. Line coordinates are snapped with `| 0` and offset by `+ 0.5` for crisp 1px lines.
+3. **Map border** (own transform): `strokeRect(0, 0, MAP_W, MAP_H)`, color `#333333`, lineWidth 8. Uses pixel-snapped camera transform.
 4. **Pellets** (screen space, manually transformed): draw from `pellets` Map. Each is a circle at radius `5 * zoom`. Skip if off-screen or `sr < 0.5`. Color from `PELLET_COLORS[color % 8]`.
-5. **World transform**: `translate(canvas.width/2, canvas.height/2), scale(zoom), translate(-camX, -camY)`.
+5. **World transform**: `translate(canvas.width/2, canvas.height/2), scale(zoom), translate(-Math.round(camX * zoom) / zoom, -Math.round(camY * zoom) / zoom)`.
 6. **Ejected mass** (from latest snapshot): semi-transparent (`globalAlpha = 0.8`), colored circles.
 7. **Viruses** (from latest snapshot): green spiky circles with 20 spikes, alternating inner/outer radius (0.85/1.15 of `massToRadius(100)`), `globalAlpha = 0.6`.
 8. **Other players' cells**: exponential smoothing toward target positions:
@@ -974,16 +1271,7 @@ const zoomAlpha = 1 - Math.pow(0.5, dt / 80);                     // 80ms halfli
    vis.radius += (vis.tr - vis.radius) * cellAlpha;
    ```
    Sorted by radius ascending (smallest drawn first). Bodies drawn first, then names in a second pass.
-9. **Own cells**: velocity-extrapolated display smoothing:
-   ```javascript
-   const ownAlpha = 1 - Math.pow(0.5, dt / 30);  // 30ms halflife
-   const tickElapsed = clamp((now - lastPredictTime) / TICK_MS, 0, 2);
-   const extX = c.x + (c.vx ?? 0) * tickElapsed;
-   const extY = c.y + (c.vy ?? 0) * tickElapsed;
-   c.displayX = (c.displayX ?? extX) + (extX - (c.displayX ?? extX)) * ownAlpha;
-   c.displayY = (c.displayY ?? extY) + (extY - (c.displayY ?? extY)) * ownAlpha;
-   ```
-   Sorted by radius ascending. Bodies drawn first, then names in a second pass.
+9. **Own cells**: drawn at display position (predicted + error). Sorted by radius ascending. Bodies drawn first, then names in a second pass.
 10. **Restore transform**.
 11. **HUD elements** (screen space): kill feed, leaderboard, minimap, score, HUD stats, touch buttons.
 
@@ -1017,7 +1305,9 @@ Pre-allocated scratch buffers (`Float32Array`) avoid per-frame GC.
 
 #### Leaderboard
 
-Top-right corner, 200px wide. Header "Leaderboard", then up to 10 entries showing rank and name. If the local player is not in top 10, their rank is computed and replaces the 10th slot. Self is highlighted with `rgba(255,255,255,0.2)` background and yellow text (`#ffff44`).
+Top-right corner, 200px wide. Header "Leaderboard", then up to 10 entries showing rank and name left-aligned, **mass right-justified** against the right edge of the panel. If the local player is not in top 10, their rank is computed and replaces the 10th slot. Self is highlighted with `rgba(255,255,255,0.2)` background and yellow text (`#ffff44`).
+
+The mass is drawn with `ctx.textAlign = "right"` and positioned at `x + w - 12`, while the rank and name are drawn with `ctx.textAlign = "left"` at `x + 12`.
 
 #### Minimap
 
@@ -1025,7 +1315,7 @@ Bottom-right corner, 150x150px. Semi-transparent black background. Shows map bou
 
 #### Kill Feed
 
-Top-left corner. Up to `KILL_FEED_MAX` (5) entries, each lasting `KILL_FEED_DURATION` (4000ms). Entries involving the local player are yellow, others white. Fades out over last 1000ms.
+Top-left corner. Up to `KILL_FEED_MAX` (5) entries, each lasting `KILL_FEED_DURATION` (4000ms). Entries involving the local player are yellow, others white. Leave events are gray (`#888`). Fades out over last 1000ms.
 
 #### Score Display
 
@@ -1033,12 +1323,17 @@ Bottom center. Bold 20px text "Score: {mass}" with black outline and white fill.
 
 #### HUD Stats
 
-Bottom-left corner, 160x88px semi-transparent box showing:
-- RTT in ms
-- Packet loss %
-- Interpolation delay in ms
-- Server tick duration in microseconds + budget % (color-coded: green < 50%, yellow < 80%, red > 80%)
-- Player count + memory usage
+Bottom-left corner, 190x118px semi-transparent box showing:
+- Line 1: `FPS: {fps} | RTT: {rtt}ms`
+- Line 2: `Loss: {loss}% | Interp: {delay}ms`
+- Line 3: `Tick: {ms}ms ({budget}%)` -- color-coded: green < 50%, yellow < 80%, red > 80%
+- Line 4: `Peak: {peakMs}ms` -- color-coded: green < 25ms, yellow < 40ms, red > 40ms
+- Line 5: `Cells: {cells} | Eject: {ejected}`
+- Line 6: `{players}p | {memory}`
+
+Memory is displayed as MB if > 1024 KB, otherwise KB.
+
+All text is 11px monospace, green `#0f0` by default.
 
 #### Touch Buttons
 
@@ -1175,7 +1470,7 @@ Offset  Size  Type   Field
 6       2     u16    cellCount (0 = dead)
 ```
 
-#### ENTITY_SERVER_STATS (type 8, 12 bytes, 1 entry, every 10 ticks)
+#### ENTITY_SERVER_STATS (type 8, 20 bytes, 1 entry, every 10 ticks)
 
 ```
 Offset  Size  Type   Field
@@ -1183,6 +1478,9 @@ Offset  Size  Type   Field
 4       2     u16    playerCount
 6       2     u16    budgetBps (basis points: tickUs * 10000 / 50000)
 8       4     u32    memKb (process RSS in KB, Linux only)
+12      4     u32    peakTickUs (peak tick duration since last send)
+16      2     u16    cellCount (total cells across all players)
+18      2     u16    ejectedCount (total ejected mass entities)
 ```
 
 #### ENTITY_END (type 0)
@@ -1320,11 +1618,12 @@ Per connected client:
 ```
 Rooms: Arc<RwLock<HashMap<String, Arc<Room>>>>
   +-- Room:
-       world:      Mutex<World>        <- always locked BEFORE clients
-       clients:    Mutex<HashMap>      <- always locked AFTER world
-       event_tx:   broadcast::Sender   (capacity 256)
-       tick_count: AtomicU32
+       world:        Mutex<World>        <- always locked BEFORE clients
+       clients:      Mutex<HashMap>      <- always locked AFTER world
+       event_tx:     broadcast::Sender   (capacity 256)
+       tick_count:   AtomicU32
        last_tick_us: AtomicU32
+       peak_tick_us: AtomicU32
 
 Sessions: Arc<RwLock<HashMap<String, Session>>>
   (keyed by token string, shared across all rooms)
@@ -1491,21 +1790,37 @@ Add death screen and spectating.
 
 **Test**: Two players can eat each other. Viruses pop large cells.
 
-### Phase 6: Client Prediction and Interpolation
+### Phase 6: Client Movement Smoothing System
 
-Add `moveCellsToTarget()` on client (must match server exactly).
-Add input buffer, reconciliation on snapshot.
-Add interpolation buffer with adaptive delay.
-Add exponential display smoothing for own and other cells.
-Add velocity extrapolation for own cells.
+**This phase is critical for visual quality. Implement all three layers.**
+
+Add `moveCellsToTarget()` on client with the optional `scale` parameter (must match server exactly, including `6.6` BASE_SPEED literal).
+Add input buffer, reconciliation on snapshot with error computation (`errX`/`errY`).
+Add 60fps prediction in render loop: `moveCellsToTarget(myCells, targetDirX, targetDirY, dt / TICK_MS)`.
+Add error decay in render loop: `errDecay = Math.pow(0.5, dt / 100)` with snap-to-zero at 0.01.
+Add pixel-snapped camera transform: `Math.round(camX * zoom) / zoom`.
+Add interpolation buffer with adaptive delay for other players.
+Add exponential display smoothing for other players' cells (60ms halflife).
 Add clock sync.
 
-**Test**: Movement feels smooth with simulated latency.
+**Test**: Movement feels smooth with simulated latency. No visible staircase at 20Hz. No micro-jumps on reconciliation. No shimmer on cell borders.
 
 ### Phase 7: Polish and AI
 
-Add bot lifecycle (step 12) and AI (step 13).
-Add leaderboard (step 14).
+Add bot lifecycle (step 12) with personality system:
+- `BotParams` struct with all 11 parameters.
+- `bot_params()` function mapping personality ID to parameters.
+- Weighted random personality assignment at spawn (35/15/35/15).
+- Random starting mass 10-500.
+- MIN_PLAYERS = 40.
+
+Add bot AI (step 13) with personality-driven behavior:
+- Personality-specific flee/chase/pellet ranges and thresholds.
+- Hunter holds chase direction 500ms.
+- Coward edge bias.
+- Opportunist random eject and spontaneous splits.
+
+Add leaderboard (step 14) with mass right-justified.
 Add wobble/jelly physics.
 Add minimap.
 Add touch input support.
@@ -1513,11 +1828,16 @@ Add reconnection with session tokens.
 Add stale client reaping and grace period.
 Add rate limiting (datagrams and chat).
 Add occlusion culling for ejected mass.
-Add server stats in snapshots.
+Add server stats in snapshots (tick time, peak tick, cell count, ejected count, memory).
 
-**Test**: Room fills with bots, leaderboard works, mobile controls work.
+**Test**: Room fills with 40 bots of varied personalities and masses, leaderboard works, mobile controls work.
 
-### Phase 8: Deployment
+### Phase 8: Debug Dashboard and Deployment
+
+Add tick profiling ring buffer (`TickLog`, `TickSample`).
+Add `/debug` route serving the inline performance dashboard HTML.
+Add `/debug/data` route serving JSON tick data.
+Add expanded HUD stats (FPS, peak tick time, cell/ejected counts).
 
 Create `deploy.sh`.
 Set up GCE VM with firewall rules.

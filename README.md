@@ -22,7 +22,12 @@ cargo run
 - Eject mass to feed viruses or bait opponents
 - Viruses explode large players into fragments; feed a virus 7 ejected masses to spawn a new one
 - Mass decays over time above 200 -- stay active or shrink
-- 20 AI bots per room fill empty servers (flee, chase, seek pellets, wander)
+- 40 AI bots per room with 4 personality types:
+  - **Grazer** -- passive pellet farmer, avoids conflict
+  - **Hunter** -- aggressive predator, chases players and splits to kill
+  - **Opportunist** -- balanced and context-sensitive, occasional mass ejects
+  - **Coward** -- survival-focused edge-hugger, rarely engages
+- Bots spawn at varied sizes (mass 10--500) for a more natural-feeling lobby
 - Random spawn positions across the 5000x5000 map
 - Death spectating -- briefly follow your killer's camera before the death screen
 
@@ -30,20 +35,40 @@ cargo run
 - Authoritative server at 20 Hz tick rate
 - Client-side prediction with server reconciliation (rollback unconfirmed inputs)
 - Frame-rate-independent exponential smoothing for other players
+- Reconciliation error decay -- corrections from server snapshots are absorbed as exponentially decaying offsets (100ms halflife) rather than snapping, producing smooth visual corrections even under packet loss
+- Pixel-snapped camera -- camera translation is rounded to physical pixels to eliminate sub-pixel jitter on the background grid and static world elements
 - Adaptive interpolation delay (adjusts to jitter)
 - Input redundancy (last 3 inputs sent per packet to handle loss)
 - Delta-encoded pellet updates over reliable stream
 - Reconnection with 30-second grace period (preserves your cells)
 
+**Client Smoothing Architecture**
+
+The client runs a three-layer smoothing system designed for 60fps rendering on a 20Hz server tick:
+
+1. **Own cells** -- predicted locally every frame using the last input direction, then reconciled against server snapshots. Reconciliation errors become decaying offsets (`errX`/`errY` per cell, 100ms halflife) so corrections blend in over several frames instead of causing visible jumps.
+2. **Other players** -- frame-rate-independent exponential smoothing (60ms halflife) interpolates each cell's visual position toward the server target. Combined with an adaptive interpolation buffer (50--200ms delay based on measured jitter), this produces smooth motion even with packet loss.
+3. **Camera** -- follows the mass-weighted centroid of own cells with frame-rate-independent smoothing (40ms halflife), plus zoom smoothing (80ms halflife). The final camera translation is pixel-snapped to eliminate shimmer on the grid.
+
+All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame-rate-independent.
+
 **UI/HUD**
-- Leaderboard (top 10, shows your rank if outside top 10)
+- Leaderboard (top 10 by mass, shows your rank if outside top 10)
 - Kill feed with timed fade-out
 - Minimap with player position indicator
 - Score display and peak score on death
-- Network stats: RTT, packet loss %, interpolation delay
-- Server performance: tick load %, tick duration, memory, player count
+- Network stats: FPS, RTT, packet loss %, interpolation delay
+- Server performance: tick duration, peak tick time, budget %, cell/ejected counts, memory, player count
 - Lobby screen with name and room selection
 - Wobble/jelly cell physics for visual flair
+
+**Debug Dashboard**
+- Available at `/debug` endpoint
+- Tick duration chart (last 60 seconds at 20Hz resolution)
+- Entity count chart (cells, ejected mass over time)
+- Spike detection with configurable threshold
+- Live stats: average tick time, peak tick time, player count, memory usage, uptime
+- Auto-refreshes every second
 
 ## Controls
 
@@ -79,25 +104,30 @@ cargo run
 
 ```
 Browser (vanilla JS, Canvas 2D)       Rust Server (authoritative, 20 Hz)
-──────────────────────────────        ─────────────────────────────────────
-Mouse direction + actions  ─datagram→  Apply inputs, move cells
+----------------------------------     -------------------------------------
+Mouse direction + actions  -datagram->  Apply inputs, move cells
   [i8 dir_x, i8 dir_y, u8 actions]    Eat logic (pellets, players, ejected)
   + seq number + snapshot ack          Split/merge/eject physics
                                        Virus interaction (pop + feed)
-                                       Bot AI (flee/chase/seek/wander)
+                                       Bot AI (4 personalities, 40 bots)
                                        Mass decay
                                        Build per-client viewport snapshot
 
-Parse binary snapshot     ←─datagram─  Tagged entity format:
-  → reconcile own cells (rollback)       cells, ejected, viruses,
-  → interpolate other players            leaderboard, self-state,
-  → render at 60fps                      server stats
+Parse binary snapshot     <-datagram-  Tagged entity format:
+  -> reconcile own cells (rollback)      cells, ejected, viruses,
+  -> error decay smoothing               leaderboard, self-state,
+  -> interpolate other players           server stats
+  -> render at 60fps (pixel-snapped)
 
-Pellet map (local)        ←──stream──  Delta-encoded pellet spawn/eat
-Kill feed, names, events  ←──stream──  Reliable delivery via bidi stream
+Pellet map (local)        <--stream--  Delta-encoded pellet spawn/eat
+Kill feed, names, events  <--stream--  Reliable delivery via bidi stream
+
+Debug dashboard at /debug              Tick profiling ring buffer (1200 samples)
+  tick duration charts                   entity counts, spike detection
+  entity count graphs                    memory + player tracking
 ```
 
-The server is a single Rust binary (`src/main.rs`) with the client (`index.html`) embedded at compile time via `include_str!`. No build step for the client. See `CLAUDE.md` for the full protocol specification and deployment details.
+The server is a single Rust binary (`src/main.rs`, ~1900 lines) with the client (`index.html`, ~1200 lines) embedded at compile time via `include_str!`. No build step for the client. See `CLAUDE.md` for the full protocol specification and deployment details.
 
 ## Configuration
 
