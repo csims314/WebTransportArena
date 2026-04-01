@@ -62,15 +62,15 @@ This PRD documents the **complete current implementation** and serves as a bluep
 ```
 Cargo.toml          # Binary name: webtransport-chat
 Cargo.lock          # Pinned dependency versions
-src/main.rs         # Entire server: game loop, networking, room management (~1578 lines)
-index.html          # Entire client: rendering, prediction, interpolation, input, UI (~1117 lines, inline JS)
+src/main.rs         # Entire server: game loop, networking, room management (~1634 lines)
+index.html          # Entire client: rendering, prediction, interpolation, input, UI (~1178 lines, inline JS)
 Dockerfile          # Multi-stage build: rust:1.94-slim builder -> debian:bookworm-slim runtime
 deploy.sh           # Production deploy script (Docker cross-compile + upload to GCE VM)
 README.md           # User-facing readme
 screenshot.png      # Gameplay screenshot for README
 CLAUDE.md           # Dev instructions
 PRDs/               # This document
-.gitignore          # Ignores /target, *.key, /state
+.gitignore          # Ignores /target, *.key
 ```
 
 There are no tests. The project is a single-binary server with an embedded HTML client (`include_str!("../index.html")`).
@@ -97,655 +97,296 @@ axum-server = { version = "0.7", features = ["tls-rustls"] }
 rustls = "0.23"
 ```
 
-### Resolved Versions (Cargo.lock)
+### Role of Each Dependency
 
-| Crate | Resolved Version |
-|-------|-----------------|
-| wtransport | 0.6.1 |
-| tokio | 1.50.0 |
-| axum | 0.8.8 |
-| axum-server | 0.7.3 |
-| rustls | 0.23.37 |
-| sha2 | 0.10.9 |
-| hex | 0.4.3 |
-
-### Client Dependencies
-
-None. Vanilla JS, no build step, no npm packages. All JS is inline in `index.html`.
-
----
-
-## Complete HTML Structure and CSS
-
-The entire client is a single `index.html` file with inline CSS and JS. This section documents the **exact** HTML structure and **complete** CSS block.
-
-### HTML Document Structure
-
-```html
-<!DOCTYPE html>
-<html>
-<head>
-  <title>Agar.io</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <style>
-    /* Full CSS block documented below */
-  </style>
-</head>
-<body>
-  <canvas id="canvas"></canvas>
-  <div id="status"></div>
-
-  <div id="lobby">
-    <h1>Agar.io</h1>
-    <p>Move with mouse | Space to split | W to eject mass</p>
-    <input id="nameInput" placeholder="Your name" autocomplete="off" autofocus>
-    <input id="roomInput" placeholder="Room (default)" value="default">
-    <button id="joinBtn">Play</button>
-    <p class="hint"><kbd>Space</kbd> split &middot; <kbd>W</kbd> eject mass &middot; mouse to move</p>
-  </div>
-
-  <div id="death">
-    <h2>Game Over</h2>
-    <p id="deathScore">Score: 0</p>
-    <p class="sub" id="deathPeak">Peak: 0</p>
-    <button id="playAgainBtn">Play Again</button>
-  </div>
-
-  <script>
-    // All JS goes here -- documented in subsequent phases
-  </script>
-</body>
-</html>
-```
-
-### HTML Elements and Their Roles
-
-| Element | ID | Role |
+| Crate | Version | Purpose |
 |---|---|---|
-| `<canvas>` | `canvas` | Full-viewport game rendering surface. Resized to `window.innerWidth x window.innerHeight` on load and resize. |
-| `<div>` | `status` | Connection status bar at bottom-center. Hidden by default, shown during connecting/reconnecting/errors. |
-| `<div>` | `lobby` | Full-screen lobby overlay. Contains name input, room input, Play button. Hidden when game starts. |
-| `<div>` | `death` | Full-screen death overlay. Contains score, peak mass, Play Again button. Hidden by default, shown on death after spectate period. |
-| `<input>` | `nameInput` | Player name text input. Autofocused. Enter key triggers Play. |
-| `<input>` | `roomInput` | Room name text input. Default value "default". Enter key triggers Play. |
-| `<button>` | `joinBtn` | "Play" button that starts the game. |
-| `<p>` | `deathScore` | Displays final score on death screen. |
-| `<p>` | `deathPeak` | Displays peak mass on death screen. Has class `sub` for smaller gray styling. |
-| `<button>` | `playAgainBtn` | "Play Again" button on death screen. Resets state and reconnects. |
+| `wtransport` | 0.6 | WebTransport/QUIC endpoint, datagrams, bidirectional streams, self-signed cert identity |
+| `tokio` | 1 (full) | Async runtime, timers, `broadcast` and `watch` channels, `Mutex`, task spawning |
+| `axum` | 0.8 | HTTP routing for serving the HTML page |
+| `axum-server` | 0.7 (tls-rustls) | TLS-enabled HTTPS server using the same self-signed cert |
+| `rustls` | 0.23 | TLS crypto provider (ring backend); must call `ring::default_provider().install_default()` at startup |
+| `sha2` | 0.10 | SHA-256 hash of DER cert bytes for client cert pinning |
+| `hex` | 0.4 | Hex-encode the cert hash; also hex-encode session tokens |
 
-### Complete CSS Block
-
-Every CSS rule must be included exactly as shown. Missing rules will cause layout issues.
-
-```css
-* { margin: 0; padding: 0; box-sizing: border-box; }
-body { overflow: hidden; background: #111; font-family: sans-serif; }
-canvas { position: absolute; inset: 0; }
-#lobby {
-  position: absolute; inset: 0; display: flex; flex-direction: column;
-  align-items: center; justify-content: center; background: #f2fbf2; z-index: 10;
-}
-#lobby h1 { font-size: 48px; margin-bottom: 8px; color: #333; }
-#lobby p { color: #666; margin-bottom: 24px; font-size: 14px; }
-#lobby input {
-  padding: 10px; font-size: 16px; width: 240px; margin-bottom: 10px;
-  border: 1px solid #ccc; border-radius: 4px; text-align: center;
-}
-#lobby button {
-  padding: 12px 40px; font-size: 18px; font-weight: bold; cursor: pointer;
-  background: #4CAF50; color: white; border: none; border-radius: 4px;
-  margin-top: 8px;
-}
-#lobby button:hover { background: #45a049; }
-#lobby input:focus { outline: none; border-color: #4CAF50; }
-#lobby .hint { color: #999; font-size: 12px; margin-top: 16px; }
-#lobby .hint kbd {
-  background: #eee; border: 1px solid #ccc; border-radius: 3px;
-  padding: 1px 5px; font-family: monospace; font-size: 11px;
-}
-#death {
-  position: absolute; inset: 0; display: none; flex-direction: column;
-  align-items: center; justify-content: center;
-  background: rgba(0,0,0,0.6); z-index: 10;
-}
-#death h2 { color: white; font-size: 40px; margin-bottom: 12px; }
-#death p { color: white; font-size: 24px; margin-bottom: 8px; }
-#death .sub { color: #aaa; font-size: 18px; }
-#death button {
-  padding: 12px 40px; font-size: 18px; font-weight: bold; cursor: pointer;
-  background: #4CAF50; color: white; border: none; border-radius: 4px;
-  margin-top: 20px;
-}
-#death button:hover { background: #45a049; }
-#status {
-  position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%);
-  color: #fff; font-size: 14px; background: rgba(0,0,0,0.6);
-  padding: 6px 16px; border-radius: 4px; z-index: 20;
-  display: none; text-align: center;
-}
-#status.error { color: #f66; }
-```
-
-### CSS Design Notes
-
-- The universal reset (`* { margin: 0; ... }`) is critical -- without it, browser default margins shift the canvas.
-- The lobby uses `inset: 0` (shorthand for top/right/bottom/left: 0) to cover the entire viewport.
-- Death overlay uses `display: none` initially, switched to `display: flex` via JS when shown.
-- Status bar uses `transform: translateX(-50%)` to horizontally center it while anchored at `left: 50%`.
-- The `.error` class on status turns the text red (`#f66`) for error messages.
-- Touch devices: `user-scalable=no` in the viewport meta prevents pinch-zoom interfering with the game.
+**No base64 crate** -- there is a custom `base64_encode()` function for PEM encoding.
 
 ---
 
-## Client State Machine
-
-The client transitions between these states. Understanding this flow is critical for correct implementation.
-
-```
-                    +----------+
-                    |  LOBBY   |  (initial state)
-                    +----+-----+
-                         | user clicks Play / presses Enter
-                         v
-                    +----------+
-               +--->| CONNECTING|  WebTransport handshake
-               |    +----+-----+
-               |         | transport.ready + !id: received
-               |         v
-               |    +----------+
-               |    |  PLAYING |  alive=true, myCells.length > 0
-               |    +----+-----+
-               |         | all cells eaten (self_state.cellCount === 0)
-               |         v
-               |    +----------+
-               |    | SPECTATING|  alive=false, watching killer's camera
-               |    +----+-----+  (server sends killer's cam_x/cam_y/zoom)
-               |         | SPECTATE_DURATION (3000ms) elapsed
-               |         v
-               |    +----------+
-               |    |  DEATH   |  death overlay shown
-               |    |  SCREEN  |
-               |    +----+-----+
-               |         | user clicks "Play Again"
-               |         v
-               |    +----------+
-               |    |  RESET   |  clear state, close transport
-               |    +----+-----+
-               |         | main() reconnect loop restarts
-               |         |
-               +---------+
-               |
-               |    (connection lost at any point)
-               |         v
-               |    +----------+
-               +----| RECONNECT|  retry with backoff (max 10 retries)
-                    +----------+
-```
-
-### State Variables
-
-| Variable | Type | Controls |
-|---|---|---|
-| `myId` | `number \| null` | Set on `!id:` receipt. `null` means not yet connected. |
-| `alive` | `boolean` | `true` when player has cells, `false` when dead/spectating. |
-| `deathTime` | `number` | `performance.now()` timestamp of death. 0 when alive. Used to time spectate duration. |
-| `myCells` | `array` | Own predicted cells. Empty when dead. |
-| `sessionToken` | `string \| null` | Set on `!id:` receipt. Cleared on "Play Again" (forces fresh connection). |
-| `activeTransport` | `WebTransport \| null` | The current WebTransport connection. Closed on "Play Again". |
-
-### State Transitions in Detail
-
-**Lobby -> Connecting:**
-```javascript
-function startGame() {
-  const room = document.getElementById("roomInput").value.trim() || "default";
-  myName = document.getElementById("nameInput").value.trim() || "Player";
-  document.getElementById("lobby").style.display = "none";
-  alive = true;
-  peakMass = 0;
-  lastMass = 0;
-  myCells = [];
-  main(room);  // enters the connect + retry loop
-}
-```
-
-**Playing -> Spectating:**
-Detected in `onSnapshot()` when `snap.self_state.cellCount === 0`:
-```javascript
-if (snap.self_state.cellCount === 0) {
-  if (alive) {
-    alive = false;
-    myCells = [];
-    deathTime = performance.now();
-  }
-  // Camera follows killer (server sends killer's cam position)
-}
-```
-
-**Spectating -> Death Screen:**
-Timed in `onSnapshot()`:
-```javascript
-if (deathTime > 0 && now - deathTime > SPECTATE_DURATION) {
-  showDeath();
-  deathTime = 0; // only show once
-}
-```
-
-**Death Screen -> Reset -> Connecting:**
-```javascript
-document.getElementById("playAgainBtn").addEventListener("click", () => {
-  document.getElementById("death").style.display = "none";
-  alive = true;
-  peakMass = 0;
-  lastMass = 0;
-  myCells = [];
-  inputBuffer.length = 0;
-  lastProcessedTick = 0;
-  sessionToken = null;       // force fresh connection (no reconnect)
-  interpBuffer.length = 0;
-  clockOffset = null;
-  if (activeTransport) {
-    activeTransport.close();  // triggers main() reconnect loop
-    activeTransport = null;
-  }
-});
-```
-
-**Connection Lost -> Reconnecting:**
-Handled by `main()`:
-```javascript
-async function main(roomName) {
-  const MAX_RETRIES = 10;
-  let retries = 0;
-  while (retries < MAX_RETRIES) {
-    try {
-      await connect(roomName);
-    } catch (e) {
-      // ...
-    } finally {
-      if (clientTickHandle) { clearInterval(clientTickHandle); clientTickHandle = null; }
-      dgWriter = null; streamWriter = null;
-    }
-    retries++;
-    if (retries < MAX_RETRIES) {
-      const delay = Math.min(1000 * retries, 5000);
-      showStatus(`Reconnecting in ${Math.round(delay/1000)}s... (${retries}/${MAX_RETRIES})`, false);
-      await new Promise(r => setTimeout(r, delay));
-    }
-  }
-  showStatus("Disconnected -- could not reach server", true);
-}
-```
-
----
-
-## Phase 1: Project Setup, HTTPS Server, WebTransport Connection
-
-### Goal
-Set up the Rust project, generate self-signed certs, serve the HTML page over HTTPS, and establish a WebTransport connection with bidirectional stream.
-
-### Server
-
-**Cargo.toml** as shown above.
-
-**Certificate generation:**
-- Use `wtransport::Identity::self_signed()` with SAN entries for the configured host plus `localhost`, `127.0.0.1`, `::1`
-- Compute SHA-256 hash of the DER certificate: `hex::encode(Sha256::digest(der_bytes))`
-- Write PEM cert and key to temp files (`$TMPDIR/wt-cert.pem`, `$TMPDIR/wt-key.pem`) for the HTTPS server
-- Custom `base64_encode()` function for PEM encoding (no base64 crate dependency)
-
-**Custom base64 encoder:**
-```rust
-fn base64_encode(data: &[u8]) -> String {
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
-    for chunk in data.chunks(3) {
-        let b = match chunk.len() {
-            3 => [chunk[0], chunk[1], chunk[2]],
-            2 => [chunk[0], chunk[1], 0],
-            _ => [chunk[0], 0, 0],
-        };
-        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
-        out.push(CHARS[(n >> 18 & 63) as usize] as char);
-        out.push(CHARS[(n >> 12 & 63) as usize] as char);
-        if chunk.len() > 1 { out.push(CHARS[(n >> 6 & 63) as usize] as char); } else { out.push('='); }
-        if chunk.len() > 2 { out.push(CHARS[(n & 63) as usize] as char); } else { out.push('='); }
-    }
-    out
-}
-```
-
-**PEM generation:**
-- Certificate: wrap base64-encoded DER in `-----BEGIN CERTIFICATE-----` / `-----END CERTIFICATE-----`, 76-char line wrapping
-- Private key: wrap base64-encoded secret DER in `-----BEGIN PRIVATE KEY-----` / `-----END PRIVATE KEY-----`, 76-char line wrapping
-
-**HTTPS server (axum + axum-server):**
-- Serve HTML at `/` via `axum::Router` with `axum::response::Html`
-- HTML is embedded at compile time: `include_str!("../index.html")`
-- Replace `__CERT_HASH__` placeholder with the hex SHA-256 hash
-- Replace `__WT_PORT__` placeholder with the WebTransport port number
-- Bind to `0.0.0.0:{HTTP_PORT}` with TLS using the PEM files
-
-**WebTransport endpoint:**
-- Use `wtransport::Endpoint::server()` with `ServerConfig::builder().with_bind_default(wt_port).with_identity(identity)`
-- Accept loop: for each incoming session, spawn a tokio task for `handle_client()`
-
-**Environment variables:**
+## Environment Variables
 
 | Env var | Default | Description |
 |---------|---------|-------------|
 | `WT_PORT` | `4433` | WebTransport (QUIC/UDP) port |
 | `HTTP_PORT` | `8080` | HTTPS server port |
-| `WT_HOST` | `localhost` | Hostname for self-signed cert SAN |
-
-**Global ID counter:**
-```rust
-static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-```
-
-**Crypto provider init (must be first line of main):**
-```rust
-rustls::crypto::ring::default_provider().install_default().expect("crypto provider");
-```
-
-### Client (Phase 1 portion)
-
-**HTML structure and CSS:** Use the **exact** HTML structure and **complete** CSS block documented in the "Complete HTML Structure and CSS" section above. All elements must be present from Phase 1, even if some (like the death screen) are not used until later phases.
-
-**Canvas setup:**
-```javascript
-const canvas = document.getElementById("canvas");
-const ctx = canvas.getContext("2d");
-
-function resize() {
-  canvas.width = window.innerWidth;
-  canvas.height = window.innerHeight;
-}
-window.addEventListener("resize", resize);
-resize();
-```
-
-**Utility functions (define at top of script):**
-```javascript
-function lerp(a, b, t) { return a + (b - a) * t; }
-function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
-function massToRadius(m) { return Math.sqrt(m) * RADIUS_FACTOR; }
-function hexToBytes(hex) {
-  const b = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < hex.length; i += 2) b[i/2] = parseInt(hex.substr(i,2),16);
-  return b;
-}
-```
-
-**Connection logic:**
-```javascript
-const certHashHex = "__CERT_HASH__";
-const WT_PORT = __WT_PORT__;
-```
-- Convert hex cert hash to `Uint8Array` for `serverCertificateHashes`
-- Create `WebTransport` with `{serverCertificateHashes: [{algorithm: "sha-256", value: hashBytes.buffer}]}`
-- Await `transport.ready`
-- Create bidirectional stream, send room join message
-
-**Reconnection with backoff:**
-- Max 10 retries
-- Delay: `min(1000 * retries, 5000)` ms between attempts
-- Show status message during reconnection
-
-### Testing Phase 1
-1. Run `cargo run`. The terminal should print: `Cert SHA-256: <64-char hex>`, `Open https://localhost:8080`, and `WebTransport on :4433`.
-2. Open `https://localhost:8080` in Chrome. Accept the self-signed certificate warning ("Advanced" -> "Proceed").
-3. The lobby screen should appear: light green background (`#f2fbf2`), "Agar.io" title, name input (autofocused), room input (default value "default"), and a green "Play" button.
-4. Type a name and click "Play". The lobby should disappear. The browser console should show `WT connecting to: https://localhost:4433/` and then `Connected`.
-5. The server terminal should print `Client 0 (<name>) joined room 'default'`.
-6. The status bar at the bottom-center should briefly show "Connected" then disappear.
+| `WT_HOST` | `localhost` | Hostname added to self-signed cert SAN entries (cert always also includes `localhost`, `127.0.0.1`, `::1`) |
 
 ---
 
-## Phase 2: Room System, Session Tokens, Basic Game Loop
+## All Constants
 
-### Goal
-Implement the room system, player joining with session tokens, the 20Hz tick loop, and basic datagram exchange.
+### Server Constants (main.rs)
 
-### Constants (all phases)
+#### Core Simulation
 
-These are ALL the constants in `src/main.rs`. They must be defined exactly as shown.
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `TICK_MS` | `50` | Tick interval in ms (20 Hz) |
+| `MAP_W` | `5000.0` | Map width in game units |
+| `MAP_H` | `5000.0` | Map height in game units |
+| `START_MASS` | `10.0` | Initial mass for new players |
+| `MAX_CELLS` | `16` | Max cells per player |
+| `RADIUS_FACTOR` | `5.0` | `radius = sqrt(mass) * RADIUS_FACTOR` |
+| `BASE_SPEED` | `4.4` | Base movement speed (units/tick) |
+| `SPEED_EXPONENT` | `-0.15` | `speed = BASE_SPEED * mass^SPEED_EXPONENT` |
+| `CURSOR_DISTANCE` | `200.0` | Virtual cursor distance from center of mass |
+
+#### Pellets
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `PELLET_COUNT` | `1000` | Target pellet count per room |
+| `PELLET_MASS` | `1.0` | Mass gained per pellet eaten |
+| `PELLET_RADIUS` | `5.0` | Collision radius for pellets |
+
+#### Viruses
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `VIRUS_COUNT` | `30` | Target virus count per room |
+| `VIRUS_MASS` | `100.0` | Mass used to compute virus display radius |
+
+#### Eating
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `EAT_RATIO` | `1.1` | Eater radius must exceed `victim_radius * EAT_RATIO` |
+| `EAT_OVERLAP` | `0.6` | Eat when distance < `eater_radius - victim_radius * EAT_OVERLAP` |
+
+#### Ejecting Mass
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `MIN_MASS_EJECT` | `35.0` | Minimum cell mass to eject |
+| `EJECT_MASS_COST` | `16.0` | Mass subtracted from cell |
+| `EJECT_PELLET_MASS` | `13.0` | Mass of ejected pellet |
+| `EJECT_SPEED` | `10.0` | Initial ejected mass speed (units/tick) |
+| `EJECT_DECEL_TICKS` | `20` | Ticks to decelerate to zero |
+| `EJECT_COOLDOWN_TICKS` | `5` | Ticks between eject actions |
+
+#### Splitting
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `MIN_MASS_SPLIT` | `35.0` | Minimum cell mass to split |
+| `SPLIT_LAUNCH_SPEED` | `16.0` | Initial speed of launched cell (units/tick) |
+| `SPLIT_LAUNCH_TICKS` | `12` | Ticks to decelerate launch to zero |
+| `MERGE_DELAY_TICKS` | `600` | Ticks before cells can merge (30 seconds at 20Hz) |
+
+#### Mass Decay
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `DECAY_THRESHOLD` | `200.0` | Mass above which decay applies |
+| `DECAY_RATE` | `0.0002` | Per-tick fraction of mass lost (applied every 5 ticks, scaled by 5) |
+
+#### Spatial Grid
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `GRID_SIZE` | `200.0` | Spatial hash grid cell size for collision detection |
+
+#### Networking / Security
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `CLIENT_TIMEOUT_TICKS` | `200` | Ticks of inactivity before disconnect (10 seconds) |
+| `RECONNECT_GRACE_TICKS` | `600` | Ticks to hold player state for reconnection (30 seconds) |
+| `MAX_DGRAMS_PER_SEC` | `60` | Max datagrams per 20-tick (1s) window per client |
+| `MAX_INPUT_REDUNDANCY` | `10` | Max input entries in a single datagram |
+| `MAX_ROOM_NAME_LEN` | `32` | Max room name length |
+| `MAX_ROOMS` | `100` | Max simultaneous rooms |
+| `MAX_PLAYER_NAME_LEN` | `20` | Max player name length |
+| `MAX_CHAT_MSG_LEN` | `200` | Max chat message length |
+| `MAX_STREAM_BUFFER` | `65536` | Max leftover stream buffer (64 KB) |
+| `STREAM_MSG_RATE_TICKS` | `4` | Min ticks (200ms) between stream messages |
+
+#### Bots
+
+| Constant | Value | Description |
+|----------|-------|-------------|
+| `MIN_PLAYERS` | `20` | Target player count (bots fill to this) |
+| `BOT_WANDER_TICKS` | `60` | Base wander duration before direction change |
+| `BOT_PELLET_RANGE` | `200.0` | Range to seek pellets |
+| `BOT_FLEE_RANGE` | `300.0` | Range to flee from larger cells |
+| `BOT_CHASE_RANGE` | `250.0` | Range to chase smaller player cells |
+
+#### Snapshot Entity Type Tags
+
+| Tag | Value | Description |
+|-----|-------|-------------|
+| `ENTITY_END` | `0` | Terminates the snapshot |
+| `ENTITY_PLAYER_CELL` | `1` | Player cell (19 bytes each) |
+| `ENTITY_EJECTED` | `4` | Ejected mass (13 bytes each) |
+| `ENTITY_VIRUS` | `5` | Virus (8 bytes each) |
+| `ENTITY_LEADERBOARD` | `6` | Leaderboard entry (6 bytes each) |
+| `ENTITY_SELF_STATE` | `7` | Self-state (8 bytes, always 1 entry) |
+| `ENTITY_SERVER_STATS` | `8` | Server stats (12 bytes, always 1 entry) |
+
+#### Bot Names
 
 ```rust
-const TICK_MS: u64 = 50;
-const MAP_W: f32 = 5000.0;
-const MAP_H: f32 = 5000.0;
-
-const START_MASS: f32 = 10.0;
-const MAX_CELLS: usize = 16;
-const RADIUS_FACTOR: f32 = 5.0;
-const BASE_SPEED: f32 = 4.4;
-const SPEED_EXPONENT: f32 = -0.15;
-
-const PELLET_COUNT: usize = 1000;
-const PELLET_MASS: f32 = 1.0;
-const PELLET_RADIUS: f32 = 5.0;
-
-const VIRUS_COUNT: usize = 30;
-const VIRUS_MASS: f32 = 100.0;
-
-const EAT_RATIO: f32 = 1.1;
-const EAT_OVERLAP: f32 = 0.6;
-
-const MIN_MASS_EJECT: f32 = 35.0;
-const EJECT_MASS_COST: f32 = 16.0;
-const EJECT_PELLET_MASS: f32 = 13.0;
-const EJECT_SPEED: f32 = 10.0;
-const EJECT_DECEL_TICKS: u32 = 20;
-const EJECT_COOLDOWN_TICKS: u8 = 5;
-
-const MIN_MASS_SPLIT: f32 = 35.0;
-const SPLIT_LAUNCH_SPEED: f32 = 16.0;
-const SPLIT_LAUNCH_TICKS: u32 = 12;
-const MERGE_DELAY_TICKS: u32 = 600;    // 30 seconds
-const CURSOR_DISTANCE: f32 = 200.0;
-
-const DECAY_THRESHOLD: f32 = 200.0;
-const DECAY_RATE: f32 = 0.0002;
-
-// Snapshot entity type tags
-const ENTITY_END: u8 = 0;
-const ENTITY_PLAYER_CELL: u8 = 1;   // 19 bytes per entity
-const ENTITY_EJECTED: u8 = 4;       // 13 bytes per entity
-const ENTITY_VIRUS: u8 = 5;         // 8 bytes per entity
-const ENTITY_LEADERBOARD: u8 = 6;   // 6 bytes per entity
-const ENTITY_SELF_STATE: u8 = 7;    // 8 bytes per entity
-const ENTITY_SERVER_STATS: u8 = 8;  // 12 bytes per entity
-
-const CLIENT_TIMEOUT_TICKS: u32 = 200;
-const RECONNECT_GRACE_TICKS: u32 = 600;
-const MAX_DGRAMS_PER_SEC: u32 = 60;
-const MAX_INPUT_REDUNDANCY: usize = 10;
-
-// Security limits
-const MAX_ROOM_NAME_LEN: usize = 32;
-const MAX_ROOMS: usize = 100;
-const MAX_PLAYER_NAME_LEN: usize = 20;
-const MAX_CHAT_MSG_LEN: usize = 200;
-const MAX_STREAM_BUFFER: usize = 65536;
-const STREAM_MSG_RATE_TICKS: u32 = 4;
-
-// Bots
-const MIN_PLAYERS: usize = 20;
-const BOT_WANDER_TICKS: u32 = 60;
-const BOT_PELLET_RANGE: f32 = 200.0;
-const BOT_FLEE_RANGE: f32 = 300.0;
-const BOT_CHASE_RANGE: f32 = 250.0;
-
 const BOT_NAMES: &[&str] = &[
     "Munch", "Blob", "NomNom", "Chomper", "Jelly",
     "Dot", "Splat", "Goober", "Nibble", "Morsel",
     "Snack", "Gulp", "Bloop", "Ooze", "Wiggles",
 ];
-
-// Spatial grid
-const GRID_SIZE: f32 = 200.0;
 ```
 
-### Client Constants
+### Client Constants (index.html)
+
+| Constant | Value | Must Match Server |
+|----------|-------|-------------------|
+| `TICK_MS` | `50` | Yes |
+| `MAP_W` | `5000` | Yes |
+| `MAP_H` | `5000` | Yes |
+| `RADIUS_FACTOR` | `5.0` | Yes |
+| `CURSOR_DISTANCE` | `200` | Yes |
+| `GRID_SPACING` | `40` | No (visual grid line spacing) |
+| `INPUT_REDUNDANCY` | `3` | No (client-side buffer) |
+| `INTERP_DELAY_MIN` | `50` | No |
+| `INTERP_DELAY_MAX` | `200` | No |
+| `EXTRAP_MAX_MS` | `150` | No (max extrapolation time) |
+| `SMOOTH_HALFLIFE_MS` | `60` | No (exponential smoothing halflife) |
+| `WOBBLE_POINTS` | `30` | No (boundary wobble vertices) |
+| `WOBBLE_AMP` | `0.06` | No (max displacement as fraction of radius) |
+| `WOBBLE_MIN_SCREEN_R` | `12` | No (min screen radius for wobble) |
+| `SPECTATE_DURATION` | `3000` | No (ms to spectate killer before death screen) |
+| `KILL_FEED_MAX` | `5` | No |
+| `KILL_FEED_DURATION` | `4000` | No (ms) |
+
+#### Client Color Arrays
 
 ```javascript
-const TICK_MS = 50;
-const MAP_W = 5000, MAP_H = 5000;
-const RADIUS_FACTOR = 5.0;
-const GRID_SPACING = 40;
-const INPUT_REDUNDANCY = 3;
-const INTERP_DELAY_MIN = 50, INTERP_DELAY_MAX = 200;
-const CURSOR_DISTANCE = 200;
-const EXTRAP_MAX_MS = 150;
-const CELL_SMOOTH = 0.25;
-const SPECTATE_DURATION = 3000; // ms
-const KILL_FEED_MAX = 5, KILL_FEED_DURATION = 4000;
-const TOUCH_BTN_R = 40, TOUCH_BTN_MARGIN = 30;
+const CELL_COLORS = [
+  "#ff1a1a","#33ff33","#3333ff","#ffff33",
+  "#ff33ff","#33ffff","#ff8800","#ff3388",
+  "#88ff33","#3388ff","#ff5533","#8833ff"
+];
+const PELLET_COLORS = [
+  "#ff0000","#ff7700","#ffff00","#00ff00",
+  "#00ffff","#0077ff","#ff00ff","#ff0077"
+];
 ```
 
-### Client State Variables
-
-All client state is declared at the top of the `<script>` block. These are the complete state variables used throughout the client.
-
-```javascript
-// --- State ---
-let myId = null, myName = "", sessionToken = null;
-let alive = true, peakMass = 0, lastMass = 0, deathTime = 0;
-let camX = MAP_W / 2, camY = MAP_H / 2, zoom = 1.0;
-let targetCamX = camX, targetCamY = camY, targetZoom = 1.0;
-let targetDirX = 0, targetDirY = 0;
-let actionFlags = 0, ejectHeld = false;
-let inputSeq = 0, lastSnapTick = 0;
-const recentInputs = []; // [{dirX, dirY, actions}]
-let dgWriter = null, clientTickHandle = null;
-
-// Pellet map (from reliable stream)
-const pellets = new Map(); // id -> {x, y, color}
-
-// Name cache
-const nameCache = new Map(); // player_id -> name
-
-// Interpolation buffer
-const interpBuffer = [];
-let smoothRtt = 0, lastSnapTime = 0, smoothInterval = TICK_MS, smoothJitter = 0;
-let interpDelay = 100, clockOffset = null;
-let lastProcessedTick = 0, packetCount = 0, lostPackets = 0;
-
-// Leaderboard (from snapshot)
-let leaderboard = []; // [{id, mass}]
-
-// Server stats
-let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0};
-
-// Kill feed
-const killFeed = []; // [{text, color, time}]
-
-// Self-state from snapshot
-let selfState = null; // {id, lastInputSeq, cellCount}
-
-// Predicted own cells (with prev positions for inter-tick interpolation)
-let myCells = []; // [{x, y, mass, radius, prevX, prevY, color}]
-let tickTime = performance.now(); // time of last client tick (for lerp)
-const inputBuffer = []; // [{seq, dirX, dirY, mask}]
-const inputSendTimes = new Map();
-
-// Smoothed visual state for OTHER players' cells
-const cellVisuals = new Map(); // cellId -> {x, y, radius, color, owner, lastSeen, tx, ty, tr}
-
-// Touch input state
-let splitBtnPos = null, ejectBtnPos = null;
-
-// Network
-let streamWriter = null;
-let activeTransport = null;
-```
-
-### Entity Type Tags (Must Match Server)
+#### Entity Type Tags (client must match server)
 
 ```javascript
 const E_END = 0, E_CELL = 1, E_EJECTED = 4, E_VIRUS = 5, E_LEADER = 6, E_SELF = 7, E_STATS = 8;
 ```
 
+---
+
+## Server Architecture (main.rs)
+
 ### Data Structures
 
-**Server:**
+#### Cell
+
+Represents a single physical cell belonging to a player. Each player can have up to `MAX_CELLS` (16) cells.
 
 ```rust
-static NEXT_CELL_ID: AtomicU64 = AtomicU64::new(0);
-
 struct Cell {
-    id: u16,
+    id: u16,            // unique cell ID, wrapping u16 from AtomicU64 & 0xFFFF
     x: f32,
     y: f32,
     mass: f32,
-    launch_dx: f32,     // direction of launch (split)
-    launch_dy: f32,
-    launch_ticks: u32,  // remaining launch ticks (decelerating)
-    merge_timer: u32,   // ticks until this cell can merge with siblings
-}
-
-impl Cell {
-    fn new(x: f32, y: f32, mass: f32) -> Self {
-        let id = (NEXT_CELL_ID.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
-        Self { id, x, y, mass, launch_dx: 0.0, launch_dy: 0.0, launch_ticks: 0, merge_timer: 0 }
-    }
-    fn radius(&self) -> f32 { mass_to_radius(self.mass) }
-}
-
-struct Player {
-    cells: Vec<Cell>,
-    target_x: f32,        // normalized direction x (-1..1)
-    target_y: f32,        // normalized direction y (-1..1)
-    last_input_seq: u32,
-    prev_actions: u8,
-    name: String,
-    color: u8,            // player_id % 12
-    eject_cooldown: u8,
-    is_bot: bool,
-    wander_ticks: u32,
-    wander_dx: f32,
-    wander_dy: f32,
-    ai_cooldown: u8,      // ticks until next AI re-evaluation
+    launch_dx: f32,     // launch direction X (set on split)
+    launch_dy: f32,     // launch direction Y (set on split)
+    launch_ticks: u32,  // remaining ticks of launch motion (decelerating)
+    merge_timer: u32,   // ticks before this cell can merge with siblings
 }
 ```
 
-**Player methods:**
-- `total_mass()`: sum of all cells' mass
-- `center_of_mass()`: mass-weighted average position of all cells. Returns `(MAP_W/2, MAP_H/2)` if total mass < 0.01.
-- `zoom()`: `(64.0 / total_mass).min(1.0).powf(0.4).clamp(0.05, 1.0)`
-- `viewport_radius()`: `(1200.0 / zoom).max(600.0)` -- half-diagonal of viewport in game units
+- `Cell::new(x, y, mass)` assigns a unique `id` from a global `NEXT_CELL_ID: AtomicU64`.
+- `Cell::radius()` returns `mass_to_radius(self.mass)` = `mass.sqrt() * RADIUS_FACTOR`.
 
-**Player spawning:**
-- Random position: `x = PELLET_RADIUS + rand_f32() * (MAP_W - 2.0 * PELLET_RADIUS)`, same for y
-- Single cell with `START_MASS` (10.0)
+#### Player
 
 ```rust
-static NEXT_PELLET_ID: AtomicU64 = AtomicU64::new(0);
+struct Player {
+    cells: Vec<Cell>,       // all cells owned by this player (1..MAX_CELLS)
+    target_x: f32,          // normalized direction X (-1..1) from client input
+    target_y: f32,          // normalized direction Y (-1..1) from client input
+    last_input_seq: u32,    // last processed input sequence number
+    prev_actions: u8,       // action bitmask from last input
+    name: String,
+    color: u8,              // index into CELL_COLORS (0..11)
+    eject_cooldown: u8,     // ticks remaining before next eject allowed
+    is_bot: bool,
+    wander_ticks: u32,      // ticks remaining in current wander direction
+    wander_dx: f32,         // current wander direction X
+    wander_dy: f32,         // current wander direction Y
+    ai_cooldown: u8,        // ticks until next AI re-evaluation
+}
+```
 
+Key methods:
+- `Player::new(name, color)` spawns a single cell at a random position with `START_MASS`.
+- `Player::total_mass()` sums all cell masses.
+- `Player::center_of_mass()` returns mass-weighted average position of all cells.
+- `Player::zoom()` returns `(64.0 / total_mass).min(1.0).powf(0.4).clamp(0.05, 1.0)`.
+- `Player::viewport_radius()` returns `(1200.0 / zoom).max(600.0)` -- used for visibility culling.
+
+Spawn position: random within map bounds minus pellet radius border.
+
+```rust
+let spawn_x = PELLET_RADIUS + rand_f32() * (MAP_W - 2.0 * PELLET_RADIUS);
+let spawn_y = PELLET_RADIUS + rand_f32() * (MAP_H - 2.0 * PELLET_RADIUS);
+```
+
+#### Pellet
+
+```rust
 struct Pellet {
-    id: u16,
+    id: u16,    // unique ID from AtomicU64 & 0xFFFF
     x: f32,
     y: f32,
-    color: u8,    // 0..7
+    color: u8,  // index 0..7 into PELLET_COLORS
 }
+```
 
+Created by `random_pellet()`: position anywhere on map, random color 0..7.
+
+#### EjectedMass
+
+```rust
 struct EjectedMass {
     x: f32,
     y: f32,
-    mass: f32,
-    vx: f32,
-    vy: f32,
-    boost_ticks: u32,
-    color: u8,
+    mass: f32,           // EJECT_PELLET_MASS (13.0)
+    vx: f32,             // velocity X component
+    vy: f32,             // velocity Y component
+    boost_ticks: u32,    // remaining deceleration ticks
+    color: u8,           // matches the ejecting player's color
 }
+```
 
+#### Virus
+
+```rust
 struct Virus {
     x: f32,
     y: f32,
-    fed_count: u8,
+    fed_count: u8,   // how many ejected masses have been absorbed (pops at 7)
 }
+```
 
+Created by `random_virus()`: position within 100..MAP_W-100, 100..MAP_H-100 range.
+
+#### World
+
+```rust
 struct World {
     players: HashMap<u64, Player>,
     pellets: Vec<Pellet>,
@@ -754,22 +395,78 @@ struct World {
 }
 ```
 
-**World::new()** spawns `PELLET_COUNT` random pellets and `VIRUS_COUNT` random viruses.
+`World::new()` spawns `PELLET_COUNT` (1000) pellets and `VIRUS_COUNT` (30) viruses.
 
-**Pellet spawning:** `x = rand_f32() * MAP_W`, `y = rand_f32() * MAP_H`, `color = (rand_f32() * 8.0) as u8`
+#### Session (for reconnection)
 
-**Virus spawning:** `x = 100.0 + rand_f32() * (MAP_W - 200.0)`, `y = 100.0 + rand_f32() * (MAP_H - 200.0)`, `fed_count = 0`
+```rust
+struct Session {
+    id: u64,
+    name: String,
+    room_name: String,
+    disconnected_tick: Option<u32>,   // set on disconnect, cleared on reconnect
+}
+```
 
-**PRNG:** Thread-local xorshift. No external crate.
+Sessions are stored in `Sessions = Arc<RwLock<HashMap<String, Session>>>` keyed by token string.
+
+#### ClientHandle
+
+```rust
+struct ClientHandle {
+    snap_tx: watch::Sender<Vec<u8>>,  // snapshot delivery channel
+    rewind_ticks: f32,                 // smoothed RTT estimate in ticks
+    last_active_tick: u32,             // for timeout detection
+    dgram_count: u32,                  // rate limiter counter
+    rate_window_tick: u32,             // start of current rate window
+    killed_by: Option<u64>,            // killer player ID (for spectate camera)
+}
+```
+
+#### Room
+
+```rust
+struct Room {
+    name: String,
+    world: Mutex<World>,
+    clients: Mutex<HashMap<u64, ClientHandle>>,
+    event_tx: broadcast::Sender<(u64, String)>,  // capacity 256
+    tick_count: AtomicU32,
+    last_tick_us: AtomicU32,    // smoothed tick duration in microseconds
+}
+```
+
+`Rooms = Arc<RwLock<HashMap<String, Arc<Room>>>>`
+
+#### Spatial Grids
+
+Two spatial grids for collision detection:
+
+**SpatialGrid** (player cells):
+```rust
+struct SpatialGrid {
+    cells: HashMap<(i32, i32), Vec<(u64, usize)>>,  // (player_id, cell_index)
+}
+```
+
+**PelletGrid** (pellets):
+```rust
+struct PelletGrid {
+    cells: HashMap<(i32, i32), Vec<usize>>,  // pellet index
+}
+```
+
+Both use `key(x, y) = ((x / GRID_SIZE) as i32, (y / GRID_SIZE) as i32)` and query a 3x3 neighborhood around the target cell.
+
+### PRNG
+
+Thread-local xorshift64 PRNG seeded from system time:
+
 ```rust
 fn rand_f32() -> f32 {
-    use std::cell::Cell;
     thread_local! {
         static STATE: Cell<u64> = Cell::new(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64
         );
     }
     STATE.with(|s| {
@@ -783,1704 +480,865 @@ fn rand_f32() -> f32 {
 }
 ```
 
-**Helper functions:**
-```rust
-fn mass_to_radius(mass: f32) -> f32 { mass.sqrt() * RADIUS_FACTOR }
-fn speed_for_mass(mass: f32) -> f32 { BASE_SPEED * mass.powf(SPEED_EXPONENT) }
+### Core Formulas
+
+**Mass to radius:** `radius = sqrt(mass) * RADIUS_FACTOR`
+
+**Speed for mass:** `speed = BASE_SPEED * mass^SPEED_EXPONENT` = `4.4 * mass^(-0.15)`
+
+**Zoom level:** `zoom = (64.0 / total_mass).min(1.0).powf(0.4).clamp(0.05, 1.0)`
+
+**Viewport radius:** `(1200.0 / zoom).max(600.0)` -- half-diagonal of viewport in game units.
+
+### Game Loop (tick_room)
+
+Called at 20 Hz (every 50ms) for each room. Steps execute in order within a single `Mutex<World>` lock:
+
+#### Step 1: Process Inputs and Move Cells
+
+For each player:
+1. Decrement `eject_cooldown`.
+2. Compute center of mass `(cx, cy)`.
+3. Compute target point: `target = center_of_mass + normalized(target_x, target_y) * CURSOR_DISTANCE`.
+4. For each cell:
+   - **If launching** (`launch_ticks > 0`): move in launch direction with decelerating speed:
+     ```
+     frac = launch_ticks / SPLIT_LAUNCH_TICKS
+     x += launch_dx * SPLIT_LAUNCH_SPEED * frac
+     y += launch_dy * SPLIT_LAUNCH_SPEED * frac
+     launch_ticks -= 1
+     ```
+   - **Otherwise**: move toward target point:
+     ```
+     dx, dy = target - cell_position
+     dist = length(dx, dy)
+     if dist > 1.0:
+         max_speed = speed_for_mass(cell.mass)  // 4.4 * mass^(-0.15)
+         speed = max_speed * min(dist / CURSOR_DISTANCE, 1.0)
+         cell.x += (dx / dist) * speed
+         cell.y += (dy / dist) * speed
+     ```
+   - Clamp to map bounds: `x.clamp(radius, MAP_W - radius)`, same for y.
+   - Decrement `merge_timer`.
+
+#### Step 1 (continued): Split
+
+Edge-triggered on action bit 0:
+1. Collect indices of cells with mass >= `MIN_MASS_SPLIT`, sorted by mass descending.
+2. For each eligible cell (while total cells < `MAX_CELLS`):
+   - Halve the cell's mass.
+   - Create a new cell at same position with the halved mass.
+   - Set `launch_dx`, `launch_dy` to normalized `target_x/target_y`.
+   - Set `launch_ticks = SPLIT_LAUNCH_TICKS` (12).
+   - Set `merge_timer = MERGE_DELAY_TICKS` (600).
+3. After processing, clear the split flag: `player.prev_actions &= !1u8`.
+
+#### Step 1 (continued): Eject Mass
+
+Level-triggered on action bit 1, rate-limited by `eject_cooldown`:
+1. Find largest cell with mass >= `MIN_MASS_EJECT`.
+2. Subtract `EJECT_MASS_COST` (16) from the cell.
+3. Create an `EjectedMass` at `cell_position + direction * (radius + 5.0)` with:
+   - `mass = EJECT_PELLET_MASS` (13)
+   - `vx = direction_x * EJECT_SPEED`, `vy = direction_y * EJECT_SPEED`
+   - `boost_ticks = EJECT_DECEL_TICKS` (20)
+   - `color = player.color`
+4. Set `player.eject_cooldown = EJECT_COOLDOWN_TICKS` (5).
+
+#### Step 1b: Push Apart Same-Player Cells
+
+For each pair of cells belonging to the same player:
+- Skip cells that are launching (`launch_ticks > 0`).
+- Skip cells that can both merge (`both merge_timer == 0`).
+- If overlapping (`dist < ri + rj`):
+  - `push = overlap * 0.4`
+  - If coincident (`dist < 0.01`): push along deterministic axis using `cell.id.wrapping_mul(7) * 0.01` as angle.
+  - Otherwise: push along the normal between centers.
+- Re-clamp all cells to map bounds after pushing.
+
+#### Step 2: Merge Same-Player Cells
+
+For each pair of cells belonging to the same player:
+- Both must have `merge_timer == 0` and `mass >= 0.1`.
+- If overlapping (`dist_sq < (ri + rj)^2`): absorb smaller into larger (larger gets all mass, smaller set to 0).
+- Remove cells with `mass < 0.1`.
+
+#### Step 3: Build Spatial Grid
+
+Insert all player cells into `SpatialGrid` for efficient cross-player collision detection.
+
+#### Step 4: Player Eating Player (Cross-Player)
+
+For each player cell, query `SpatialGrid::nearby()` for other players' cells:
+- Must be different player.
+- Eater radius must exceed `victim_radius * EAT_RATIO` (1.1x).
+- Eat when `distance < eater_radius - victim_radius * EAT_OVERLAP` (0.6).
+- Track eat events, apply mass transfer.
+- If all of a player's cells are eaten, they are killed:
+  - Send kill event via `event_tx`: `!event:eat:{eater_name}:{victim_name}`
+  - Set `killed_by` on the victim's ClientHandle for spectating.
+  - Remove the dead player from the world.
+
+#### Step 5: Pellet Consumption
+
+Build `PelletGrid` from all pellets. For each player cell, query nearby pellets:
+- Eat if `distance_sq < (cell_radius + PELLET_RADIUS)^2`.
+- Add `PELLET_MASS` to cell.
+- Send eaten pellet IDs via event: `!pellet:eat:{id}`.
+- Remove eaten pellets.
+
+#### Step 6: Ejected Mass Consumption
+
+For each player cell, check all ejected masses:
+- Skip if `boost_ticks > 0` (still moving).
+- Eat if `distance_sq < (cell_radius + ejected_radius)^2` AND `cell_radius > ejected_radius * EAT_RATIO`.
+- Remove eaten ejected mass (using reverse-order `swap_remove`).
+
+#### Step 7: Virus Interaction
+
+**Feeding viruses:** Check moving ejected mass (`boost_ticks > 0`) against viruses. If overlapping, increment `virus.fed_count`. At `fed_count >= 7`, spawn a new virus in the direction the ejected mass was traveling (100 units away), clamped to 50..MAP-50.
+
+**Virus pop:** For player cells larger than virus radius, check overlap. When a large cell hits a virus:
+- Split the largest cell into up to `min(8, MAX_CELLS - current_count)` fragments.
+- Each fragment gets `cell_mass / (fragment_count + 1)` mass.
+- Fragments launch radially at evenly spaced angles.
+- Each fragment has `launch_ticks = SPLIT_LAUNCH_TICKS`, `merge_timer = MERGE_DELAY_TICKS`.
+- Remove the popped virus.
+
+#### Step 8: Move Ejected Mass
+
+For each ejected mass with `boost_ticks > 0`:
+```
+frac = boost_ticks / EJECT_DECEL_TICKS
+x += vx * frac
+y += vy * frac
+boost_ticks -= 1
+clamp x to [0, MAP_W], y to [0, MAP_H]
 ```
 
-**Session system:**
-```rust
-struct Session {
-    id: u64,
-    name: String,
-    room_name: String,
-    disconnected_tick: Option<u32>,
-}
-type Sessions = Arc<RwLock<HashMap<String, Session>>>;
+#### Step 9: Mass Decay (every 5 ticks, `tick % 5 == 0`)
+
+For each cell with `mass > DECAY_THRESHOLD` (200):
 ```
-- Token: `hex::encode(&Sha256::digest(format!("{id}:{nanos}").as_bytes())[..16])` (32 hex chars)
-
-**Room system:**
-```rust
-struct ClientHandle {
-    snap_tx: watch::Sender<Vec<u8>>,
-    rewind_ticks: f32,
-    last_active_tick: u32,
-    dgram_count: u32,
-    rate_window_tick: u32,
-    killed_by: Option<u64>,
-}
-
-struct Room {
-    name: String,
-    world: Mutex<World>,
-    clients: Mutex<HashMap<u64, ClientHandle>>,
-    event_tx: broadcast::Sender<(u64, String)>,
-    tick_count: AtomicU32,
-    last_tick_us: AtomicU32,
-}
-type Rooms = Arc<RwLock<HashMap<String, Arc<Room>>>>;
+cell.mass -= cell.mass * DECAY_RATE * 5.0
+// = cell.mass * 0.001 per cycle (compensated for 5-tick interval)
 ```
 
-**Locking order:** ALWAYS lock `world` before `clients`. Never reversed.
+#### Step 10: Respawn Pellets (every 5 ticks, `tick % 5 == 2`)
 
-**Room creation:**
-- `get_or_create_room()`: check read lock first, then write lock if needed
-- Limit: `MAX_ROOMS` (100)
-- Room name: alphanumeric + `-` + `_`, capped at `MAX_ROOM_NAME_LEN` (32)
+While `pellets.len() < PELLET_COUNT`, spawn random pellets. Send pellet spawn event via `event_tx`: `!pellet:spawn:{id}:{x}:{y}:{color}`.
 
-### Connection Flow
+#### Step 11: Respawn Viruses (every 10 ticks, `tick % 10 == 4`)
 
+While `viruses.len() < VIRUS_COUNT`, spawn random viruses.
+
+#### Step 12: Bot Lifecycle
+
+- Count bots and total players.
+- While `players.len() < MIN_PLAYERS`: spawn bots with random names from `BOT_NAMES`, `is_bot = true`, random wander direction.
+- If `total > MIN_PLAYERS && bot_count > 0`: remove the smallest-mass bot.
+
+#### Step 13: Bot AI (runs every 5 ticks via `ai_cooldown`)
+
+Priority-based decision making for each bot:
+
+1. **Flee** (priority 1): If any nearby cell within `BOT_FLEE_RANGE` (300) has radius > `1.2 * bot_radius`, flee in the opposite direction. Accumulate flee vectors for all threats.
+2. **Chase** (priority 2): Find the nearest non-bot player cell within `BOT_CHASE_RANGE` (250) that the bot can eat (`bot_radius > target_radius * EAT_RATIO`). Move toward it. 5% chance to split if in range.
+3. **Seek pellet** (priority 3): Find the nearest pellet within `BOT_PELLET_RANGE` (200). Move toward it.
+4. **Wander** (priority 4): Move in a random direction for `BOT_WANDER_TICKS + random(20)` ticks, then pick a new direction.
+
+Bot AI only re-evaluates every 5 ticks (`ai_cooldown`). Between evaluations, the bot holds its current direction. This prevents oscillation.
+
+#### Step 14: Build Leaderboard (every 5 ticks, `tick % 5 == 3`)
+
+Sort all players by total mass descending, keep top 10.
+
+#### Step 15: Build Per-Client Snapshots
+
+For each connected client, build a binary snapshot (reusing a single `Vec<u8>` buffer):
+
+1. Determine camera position: own player's center of mass, or killer's view if dead.
+2. Compute viewport radius for visibility culling.
+3. Collect visible entities:
+   - **Player cells**: within `viewport_radius_sq` of camera.
+   - **Ejected mass**: within viewport AND not occluded by own large cells.
+   - **Viruses**: within viewport.
+4. Serialize into the entity-type-length-value binary format (see Network Protocol section).
+5. Send via `watch::Sender` -- always-latest semantics.
+
+Occlusion check: skip ejected mass that is behind one of the client's own cells:
 ```
-Browser                                     Server
-  |                                           |
-  |-- HTTPS GET / ---------------------------->| serves index.html (cert hash + WT port injected)
-  |<- 200 OK (HTML + inline JS) --------------|
-  |                                           |
-  |-- WebTransport CONNECT -------------------->| QUIC endpoint
-  |   serverCertificateHashes: [sha256]        |
-  |<- transport.ready -------------------------|
-  |                                           |
-  |-- bidi stream open ----------------------->|
-  |-- "!room:default:PlayerName\n" ----------->| get_or_create_room(), insert Player
-  |<- "!id:42:token123abc\n" ------------------|   assign u64 ID + session token
-  |<- "!pellets:id:x:y:color;id:x:y:color;...\n" | bulk pellet data
-  |<- "!name:0:Bot1\n" (per existing player) --| name cache
-  |<- broadcast "!name:42:PlayerName\n" --------| announce to all
-  |                                           |
-  |== datagrams (20 Hz, bidirectional) ========|
-  |== reliable stream (events, chat) ==========|
+occluded(x, y, r) = any own cell where dist_sq < (cell_r - r)^2 AND cell_r > r * 2.0
 ```
-
-**Reconnection flow:**
-- Client sends `!reconnect:<token>\n` instead of `!room:...`
-- Server looks up token in sessions, clears `disconnected_tick`
-- Creates new `ClientHandle` (new watch channel)
-- Merges all surviving cells into one at center of mass (preserves total mass)
-- If player was removed during grace period, creates fresh player
-- Replies with `!id:<old_id>:<token>\n`
 
 ### Tick Loop
 
-Spawned as a tokio task:
+The tick loop runs in a tokio task with a fixed-timestep accumulator:
+
 ```rust
-let mut interval = tokio::time::interval(Duration::from_millis(TICK_MS));
+let tick_duration = Duration::from_millis(TICK_MS);
+let max_catch_up: u32 = 3;  // cap catch-up to prevent death spiral
+let mut last_tick = Instant::now();
 loop {
-    interval.tick().await;
-    let rooms = tick_rooms.read().unwrap();
+    sleep(Duration::from_millis(TICK_MS / 2)).await;
+    let now = Instant::now();
+    let elapsed = now.duration_since(last_tick);
+    let ticks_due = (elapsed.as_millis() as u32 / TICK_MS as u32).min(max_catch_up);
+    if ticks_due == 0 { continue; }
+    last_tick += tick_duration * ticks_due;
+    // Tick all rooms
     for room in rooms.values() {
-        let start = std::time::Instant::now();
         tick_room(room);
-        let elapsed_us = start.elapsed().as_micros() as u32;
-        // EWMA smooth: 90% old + 10% new
-        let prev = room.last_tick_us.load(Ordering::Relaxed);
-        let smoothed = if prev == 0 { elapsed_us } else { (prev * 9 + elapsed_us) / 10 };
-        room.last_tick_us.store(smoothed, Ordering::Relaxed);
-        reap_stale_clients(room, &tick_sessions);
+        // Smooth tick duration measurement
+        // Reap stale clients
     }
 }
 ```
 
-### Per-Client Tasks (4 concurrent)
+The sleep is `TICK_MS / 2` (25ms) to allow catching up if a tick takes too long, capped at 3 catch-up ticks to prevent death spiral.
 
-```
-Per connected client:
-  +-- dgram_reader  -- receive input datagrams, update World
-  +-- dgram_writer  -- watch rx.changed() -> send latest snapshot datagram
-  +-- event_forwarder -- broadcast rx -> write to bidi stream (spawned task)
-  +-- main task     -- bidi stream read loop (chat + initial join + disconnect cleanup)
-```
+Tick duration is measured and stored as a smoothed EMA: `smoothed = prev * 9/10 + new * 1/10`.
 
 ### Stale Client Reaping
 
 `reap_stale_clients()` runs after each tick:
-1. Find clients whose `last_active_tick` is more than `CLIENT_TIMEOUT_TICKS` (200) old
-2. Remove their `ClientHandle`
-3. Set `disconnected_tick` on their session (starts grace period)
-4. After `RECONNECT_GRACE_TICKS` (600 = 30s), remove the player from the world entirely
+1. Clients inactive for `CLIENT_TIMEOUT_TICKS` (200) are removed from `clients` map and their session gets `disconnected_tick` set.
+2. Sessions with `disconnected_tick` older than `RECONNECT_GRACE_TICKS` (600) are fully removed -- player removed from world, leave event sent.
 
-### Testing Phase 2
-1. Run `cargo run` and open `https://localhost:8080`. Click "Play".
-2. Open the browser console (F12). You should see `!id:<number>:<token>` printed from stream parsing (add a `console.log` if needed to verify).
-3. The server terminal should show the tick loop running (no errors). The `!pellets:` message should be received by the client (1000 pellets in the bulk load).
-4. Open a second browser tab to the same URL and join. The server should log a second client joining.
-5. Close one tab. The server should log a timeout after 10 seconds, then full removal after 30 seconds.
-6. Verify the status bar shows "Connected" briefly after joining.
+### Connection Handling (handle_client)
+
+1. Accept incoming WebTransport session.
+2. Accept bidirectional stream.
+3. Read first line -- either `!room:{name}:{player_name}` or `!reconnect:{token}`.
+4. For new connections:
+   - Sanitize room name (alphanumeric, `-`, `_`, max 32 chars).
+   - Sanitize player name (no `:`, `;`, newlines, max 20 chars).
+   - Generate session token: `hex(SHA256("{id}:{nanos}")[..16])` (32 hex chars).
+   - Create player, insert into world.
+5. For reconnections:
+   - Look up session by token, clear `disconnected_tick`.
+   - If player still exists, merge all cells into one at center of mass.
+   - If player was removed, create new player with same ID.
+6. Send `!id:{id}:{token}\n`.
+7. Send initial pellet data: `!pellets:{id}:{x}:{y}:{color};{id}:{x}:{y}:{color};...\n` (all pellets at once, integer coords).
+8. Send name announcements for all existing players: `!name:{id}:{name}\n` for each.
+9. Broadcast own name: `!name:{id}:{name}`.
+10. Spawn event forwarder task (broadcast rx -> bidi stream write).
+11. Spawn datagram reader task.
+12. Spawn datagram writer task.
+13. Main task reads chat from bidi stream.
+
+### Datagram Reader
+
+Reads datagrams from the QUIC connection. Each datagram format:
+
+```
+[u32 latest_seq, u8 count, u32 last_snap_ack, (i8 dir_x, i8 dir_y, u8 actions) * count]
+```
+
+Processing:
+1. Validate minimum 9 bytes.
+2. Rate limit: track `dgram_count` per 20-tick window, reject if > `MAX_DGRAMS_PER_SEC` (60).
+3. Update RTT estimate: `rewind_ticks = rewind_ticks * 0.85 + raw * 0.15` where `raw = current_tick - last_snap_ack`.
+4. Parse the last input in the redundancy buffer (most recent).
+5. Update player state: `target_x = dir_x / 127.0`, `target_y = dir_y / 127.0`, `prev_actions = actions`, `last_input_seq = latest_seq`.
+
+### Datagram Writer
+
+Watches the per-client `watch::Receiver`. On change, sends the snapshot as a QUIC datagram. Stale snapshots are silently dropped by the watch channel.
+
+### Event Forwarder
+
+Subscribes to the room's `broadcast::Sender`. Forwards all events from other clients (sender ID != own ID) to the bidi stream. Events include: chat, pellet events, kill events, name announcements, leave events.
+
+### Chat Loop
+
+Reads from bidi stream. Rate-limited to one message per `STREAM_MSG_RATE_TICKS` (4 ticks = 200ms). Messages capped at `MAX_CHAT_MSG_LEN` (200 chars). Messages starting with `!` are silently discarded. Sends `"{name}: {message}"` via broadcast.
+
+### Disconnect Cleanup
+
+On disconnect:
+1. Remove from `clients` map.
+2. Set `disconnected_tick` on session (grace period starts).
+3. Abort datagram reader and writer tasks.
+4. Print disconnect message.
 
 ---
 
-## Phase 3: Single-Cell Movement, Pellets, Eating
+## Client Architecture (index.html)
 
-### Goal
-Implement the core movement model, pellet consumption, and the binary snapshot/input protocol.
+### HTML Structure
 
-### Movement Model (Server)
+```html
+<canvas id="canvas">          <!-- Full-screen game canvas -->
+<div id="status">              <!-- Connection status overlay (bottom center) -->
+<div id="lobby">               <!-- Pre-game lobby (name/room input, Play button) -->
+<div id="death">               <!-- Death screen (score, peak, Play Again button) -->
+<script>                        <!-- All game logic, inline -->
+```
 
-Each player's cells move independently toward a target point:
+### CSS
 
-1. Compute center of mass `(cx, cy)` of all the player's cells
-2. Normalize `(target_x, target_y)` direction vector
-3. Target point = `(cx + ndx * CURSOR_DISTANCE, cy + ndy * CURSOR_DISTANCE)`
-4. For each cell:
-   - If cell is launching (split boost): travel in fixed direction at decelerating speed (handled in Phase 4)
-   - Otherwise: move toward target point
-   - `dx = target_px - cell.x`, `dy = target_py - cell.y`, `dist = sqrt(dx*dx + dy*dy)`
-   - If `dist > 1.0`:
-     - `max_speed = speed_for_mass(cell.mass)` = `BASE_SPEED * mass.powf(SPEED_EXPONENT)` = `4.4 * mass^(-0.15)`
-     - `speed = max_speed * min(dist / CURSOR_DISTANCE, 1.0)` (proportional to distance, capped at max)
-     - `cell.x += (dx / dist) * speed`
-     - `cell.y += (dy / dist) * speed`
-   - Clamp to map bounds: `cell.x = cell.x.clamp(radius, MAP_W - radius)`
+- Full-screen canvas with no margin/padding.
+- Background: `#111` for body.
+- Lobby: centered flexbox, white background (`#f2fbf2`), green buttons (`#4CAF50`).
+- Death screen: centered flexbox, semi-transparent black overlay (`rgba(0,0,0,0.6)`), white text.
+- Status bar: fixed bottom center, semi-transparent black.
 
-**Client prediction must match this exactly:**
+### State Variables
+
+Key client state:
+
 ```javascript
-function moveCellsToTarget(cells, dirX, dirY) {
-  if (cells.length === 0) return;
-  let totalMass = 0, cx = 0, cy = 0;
-  for (const c of cells) { cx += c.x * c.mass; cy += c.y * c.mass; totalMass += c.mass; }
-  if (totalMass < 0.01) return;
-  cx /= totalMass; cy /= totalMass;
-  const dlen = Math.sqrt(dirX * dirX + dirY * dirY);
-  if (dlen < 0.01) return;
-  const ndx = dirX / dlen, ndy = dirY / dlen;
-  const tx = cx + ndx * CURSOR_DISTANCE, ty = cy + ndy * CURSOR_DISTANCE;
-  for (const c of cells) {
-    const dx = tx - c.x, dy = ty - c.y;
-    const dist = Math.sqrt(dx * dx + dy * dy);
-    if (dist > 1) {
-      const maxSpd = 4.4 * Math.pow(c.mass, -0.15);
-      const spd = maxSpd * Math.min(dist / CURSOR_DISTANCE, 1.0);
-      c.x = clamp(c.x + (dx / dist) * spd, c.radius, MAP_W - c.radius);
-      c.y = clamp(c.y + (dy / dist) * spd, c.radius, MAP_H - c.radius);
-    }
-  }
-}
+let myId = null, myName = "", sessionToken = null;
+let alive = true, peakMass = 0, lastMass = 0, deathTime = 0;
+let camX = MAP_W / 2, camY = MAP_H / 2, zoom = 1.0;
+let targetCamX = camX, targetCamY = camY, targetZoom = 1.0;
+let targetDirX = 0, targetDirY = 0;
+let actionFlags = 0, ejectHeld = false;
+let inputSeq = 0, lastSnapTick = 0;
+const recentInputs = [];    // [{dirX, dirY, actions}] for redundancy
+const pellets = new Map();  // id -> {x, y, color} (from reliable stream)
+const nameCache = new Map(); // player_id -> name
+const interpBuffer = [];     // snapshot interpolation buffer
+let smoothRtt = 0, smoothInterval = TICK_MS, smoothJitter = 0;
+let interpDelay = 100, clockOffset = null;
+let lastProcessedTick = 0, packetCount = 0, lostPackets = 0;
+let leaderboard = [];        // [{id, mass}]
+let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0};
+const killFeed = [];         // [{text, color, time}]
+let selfState = null;        // {id, lastInputSeq, cellCount}
+let myCells = [];            // [{x, y, vx, vy, mass, radius, displayX, displayY, cellId, color}]
+const cellVisuals = new Map(); // cellId -> {x, y, radius, color, owner, tx, ty, tr, lastSeen}
+const wobblePhases = new Map(); // cellId -> Float32Array of phase/freq/amp triples
+const inputBuffer = [];      // [{seq, dirX, dirY, mask}]
+const inputSendTimes = new Map(); // seq -> timestamp
 ```
 
-### Input Protocol (Client -> Server, Datagrams)
+### Input Handling
 
-```
-[u32 latest_seq]           // 4 bytes, monotonically increasing
-[u8 count]                 // 1 byte, number of redundant inputs (1..INPUT_REDUNDANCY)
-[u32 last_snap_ack]        // 4 bytes, tick of last received snapshot
-Per input (3 bytes each, count entries, newest last):
-  [i8 dir_x]              // signed byte -127..127 (targetDirX * 127)
-  [i8 dir_y]              // signed byte -127..127 (targetDirY * 127)
-  [u8 actions]             // bit 0: split (edge-triggered), bit 1: eject (level-triggered)
-```
+#### Mouse Input
 
-Total: `9 + count * 3` bytes. With `INPUT_REDUNDANCY = 3`: max 18 bytes.
-
-**Client packing:**
 ```javascript
-const actions = (actionFlags & 1) | (ejectHeld ? 2 : 0);
-actionFlags &= ~1; // clear edge-triggered split after packing
-
-const dirX = Math.round(clamp(targetDirX * 127, -127, 127));
-const dirY = Math.round(clamp(targetDirY * 127, -127, 127));
-
-recentInputs.push({dirX, dirY, actions});
-while (recentInputs.length > INPUT_REDUNDANCY) recentInputs.shift();
-const count = recentInputs.length;
-
-const data = new Uint8Array(9 + count * 3);
-const view = new DataView(data.buffer);
-view.setUint32(0, inputSeq, true);
-data[4] = count;
-view.setUint32(5, lastSnapTick, true);
-for (let i = 0; i < count; i++) {
-  const inp = recentInputs[i];
-  data[9 + i * 3] = inp.dirX & 0xFF;
-  data[9 + i * 3 + 1] = inp.dirY & 0xFF;
-  data[9 + i * 3 + 2] = inp.actions;
-}
-```
-
-**Server parsing (dgram_reader):**
-- Parse `latest_seq` (u32 LE), `count` (u8, capped at `MAX_INPUT_REDUNDANCY=10`), `last_snap_ack` (u32 LE)
-- Use the LAST input in the redundancy buffer (index `count-1`): `dir_x = dgram[last_idx] as i8`, etc.
-- Denormalize: `player.target_x = dir_x as f32 / 127.0`
-- Set `player.prev_actions = actions`, `player.last_input_seq = latest_seq`
-- Rate limiting: per-client `dgram_count` counter, reset every 20 ticks (1s). Drop if > `MAX_DGRAMS_PER_SEC` (60).
-- RTT estimation: `rewind_ticks = rewind_ticks * 0.85 + raw * 0.15` where `raw = current_tick - last_snap_ack` (capped at 20.0)
-
-### Snapshot Protocol (Server -> Client, Datagrams)
-
-**Header (16 bytes):**
-```
-[u32 tick]       // server tick counter
-[f32 cam_x]      // server-computed camera X for this client
-[f32 cam_y]      // server-computed camera Y
-[f32 zoom]       // server-computed zoom level
-```
-
-**Entity blocks (repeated):**
-```
-[u8 entity_type]     // type tag
-[u16 count]          // number of entities in this block
-[u8 per_entity_size] // bytes per entity
-... count * per_entity_size bytes of entity data ...
-```
-
-**Entity type 1 -- Player cells (19 bytes each):**
-```
-[u16 owner_id]   // player ID truncated to u16
-[u16 cell_id]    // unique cell ID
-[f32 x]
-[f32 y]
-[f32 radius]     // mass_to_radius(cell.mass)
-[u8 color]       // player color index
-```
-
-**Entity type 4 -- Ejected mass (13 bytes each):**
-```
-[f32 x]
-[f32 y]
-[f32 radius]     // mass_to_radius(mass)
-[u8 color]       // matches ejecting player's color
-```
-
-**Entity type 5 -- Viruses (8 bytes each):**
-```
-[f32 x]
-[f32 y]
-```
-
-**Entity type 6 -- Leaderboard (6 bytes each):**
-```
-[u16 player_id]
-[f32 total_mass]
-```
-
-**Entity type 7 -- Self-state (8 bytes, exactly 1 entry):**
-```
-[u16 player_id]
-[u32 last_input_seq]
-[u16 cell_count]     // 0 means player is dead
-```
-
-**Entity type 8 -- Server stats (12 bytes, exactly 1 entry):**
-```
-[u32 tick_us]        // smoothed tick duration in microseconds
-[u16 player_count]
-[u16 budget_bps]     // tick budget usage in basis points (0.01%)
-[u32 mem_kb]         // process RSS in KB (Linux only, 0 on other platforms)
-```
-Budget calculation: `((tick_us as u64 * 10000) / 50000).min(65535) as u16`
-
-**End marker:** `[u8 0]`
-
-**Pellets are NOT in datagrams.** They use the reliable bidi stream (see Pellet Protocol below).
-
-**Visibility filtering:**
-- Camera position = player's center of mass (or killer's if dead/spectating)
-- `viewport_radius = (1200.0 / zoom).max(600.0)`
-- Only include entities within `viewport_radius` of camera
-- **Occlusion culling for ejected mass:** skip ejected mass that is behind the client's own large cells (radius > 30). An entity at `(x,y)` with radius `r` is occluded if any own cell at `(cx,cy)` with radius `cr` satisfies: `dx*dx + dy*dy < (cr - r)^2` AND `cr > r * 2.0`
-
-### Pellet Protocol (Reliable Bidi Stream)
-
-Pellets are delta-encoded on the reliable stream, NOT in datagrams:
-
-**On join (bulk load):**
-```
-!pellets:id:x:y:color;id:x:y:color;...\n
-```
-- `id` = u16, `x` and `y` = truncated to integer (`.0`), `color` = 0..7
-- Client stores in `Map<id, {x, y, color}>`
-
-**Runtime events (broadcast via event channel):**
-```
-!pellet:spawn:id:x:y:color\n    -- new pellet appeared (respawned)
-!pellet:eat:id\n                 -- pellet was consumed
-```
-- `x`, `y` sent as integers (cast to `i32`)
-
-### Pellet Consumption (Server)
-
-In `tick_room()`:
-```rust
-for player in players.values_mut() {
-    for cell in &mut player.cells {
-        let r = cell.radius();
-        for pellet in pellets.iter() {
-            let dx = cell.x - pellet.x;
-            let dy = cell.y - pellet.y;
-            if dx * dx + dy * dy < (r + PELLET_RADIUS) * (r + PELLET_RADIUS) {
-                cell.mass += PELLET_MASS;
-                eaten_pellet_ids.push(pellet.id);
-            }
-        }
+canvas.addEventListener("mousemove", (e) => {
+    const mx = e.clientX - canvas.width / 2;
+    const my = e.clientY - canvas.height / 2;
+    const dx = mx / zoom;
+    const dy = my / zoom;
+    const len = Math.sqrt(dx * dx + dy * dy);
+    if (len > 5) {  // deadzone
+        targetDirX = dx / len;
+        targetDirY = dy / len;
     }
-}
+});
 ```
-- Broadcast `!pellet:eat:{id}` for each eaten pellet
-- Respawn pellets to maintain `PELLET_COUNT`: broadcast `!pellet:spawn:{id}:{x}:{y}:{color}`
+
+Mouse position is relative to screen center, divided by zoom to get game-world direction. Deadzone of 5 pixels.
+
+#### Keyboard Input
+
+- **Space**: sets `actionFlags |= 1` (split, edge-triggered -- cleared each tick).
+- **W**: sets `ejectHeld = true` (level-triggered, cleared on keyup).
+- Input handlers skip `<INPUT>` elements (for chat/name fields).
+
+#### Touch Input
+
+Touch-specific constants: `TOUCH_BTN_R = 40`, `TOUCH_BTN_MARGIN = 30`.
+
+Two virtual buttons:
+- **Split** button: bottom-left corner.
+- **Eject** button: bottom-right corner.
+
+Touch processing:
+- `touchstart`: check if touch hits a button (with 10px expanded hitbox). Split button sets `actionFlags |= 1`, eject button sets `ejectHeld = true`.
+- `touchmove`: first non-button touch controls movement direction (deadzone 30 pixels, larger than mouse).
+- `touchend`: release eject if eject button no longer held.
+- All touch handlers use `{ passive: false }` and `e.preventDefault()`.
+
+### Input Sending (20 Hz)
+
+`setInterval` at `TICK_MS` (50ms):
+
+1. Increment `inputSeq`.
+2. Compute `actions = (actionFlags & 1) | (ejectHeld ? 2 : 0)`.
+3. Clear edge-triggered split: `actionFlags &= ~1`.
+4. Quantize direction to i8: `Math.round(clamp(targetDirX * 127, -127, 127))`.
+5. Maintain redundancy buffer (`INPUT_REDUNDANCY = 3` recent inputs).
+6. Build datagram:
+   ```
+   [u32 inputSeq, u8 count, u32 lastSnapTick, (i8 dirX, i8 dirY, u8 actions) * count]
+   Total: 9 + count * 3 bytes
+   ```
+7. Send via `dgWriter.write(data)`.
+8. Push to `inputBuffer` and `inputSendTimes` for prediction/RTT measurement.
+9. **Local prediction**: save previous positions, call `moveCellsToTarget(myCells, targetDirX, targetDirY)`, compute velocity per cell.
+10. Cap `inputBuffer` at 200 entries, prune old `inputSendTimes`.
 
 ### Client-Side Prediction
 
-**Input buffer:**
+`moveCellsToTarget(cells, dirX, dirY)` replicates server movement exactly:
+
 ```javascript
-const inputBuffer = []; // [{seq, dirX, dirY, mask}]
-```
-
-**On each client tick (20Hz):**
-1. Save previous display position for inter-tick lerp: `c.prevX = lerp(c.prevX, c.x, t0)`
-2. Call `moveCellsToTarget(myCells, targetDirX, targetDirY)`
-3. Push to `inputBuffer`
-
-**On snapshot receipt (reconciliation):**
-1. Extract own cells from snapshot (where `owner === myId`)
-2. Rebuild `myCells` from server state (x, y, mass, radius from snapshot)
-3. Discard confirmed inputs: `while (inputBuffer[0].seq <= confirmed) inputBuffer.shift()`
-4. Replay unconfirmed inputs: `for (inp of inputBuffer) moveCellsToTarget(myCells, inp.dirX, inp.dirY)`
-5. Preserve old display positions as `prevX/prevY` for smooth lerp transition
-
-### Testing Phase 3
-1. Join the game. Your cell should appear at a random position on the 5000x5000 map. It starts at mass 10 (radius = sqrt(10) * 5 = ~15.8 pixels in game units).
-2. Move your mouse away from the center of the screen. Your cell should move toward the cursor direction. Movement speed should be approximately 4.4 * 10^(-0.15) = ~3.1 units per tick at starting mass.
-3. Move into a colored pellet dot. The pellet should disappear from both the canvas and the minimap. Your cell radius should visibly increase (by 1 mass = ~0.15px radius increase per pellet at starting size, more visible when small).
-4. The "Score:" text at bottom-center should increment as you eat pellets.
-5. After eating a pellet, a new pellet should spawn elsewhere on the map within the same tick (the total always stays at 1000).
-6. Open a second tab and join. Both cells should be visible to each other. The other player's cell should move smoothly (exponential smoothing, not jittery).
-
----
-
-## Phase 4: Multi-Cell: Splitting, Merging, Push-Apart
-
-### Goal
-Implement cell splitting, merge timers, same-player push-apart physics, and merge logic.
-
-### Splitting (Edge-Triggered, Bit 0)
-
-When `actions & 1 != 0`:
-1. Collect splittable cell indices (mass >= `MIN_MASS_SPLIT` = 35.0)
-2. Sort by mass descending (largest cells split first)
-3. For each, if `current_count + added < MAX_CELLS` (16):
-   - Halve the original cell's mass
-   - Create new cell at same position with half mass
-   - Set `new_cell.launch_dx = dir_x`, `new_cell.launch_dy = dir_y` (normalized target direction)
-   - Set `new_cell.launch_ticks = SPLIT_LAUNCH_TICKS` (12)
-   - Set `new_cell.merge_timer = MERGE_DELAY_TICKS` (600 = 30s)
-4. Add all new cells to the player
-
-**After processing:** Clear edge-triggered split flag: `player.prev_actions &= !1u8`
-This prevents cascading splits for bots whose AI only runs every 5 ticks.
-
-### Launch Mechanics
-
-During movement, if `cell.launch_ticks > 0`:
-```rust
-let frac = cell.launch_ticks as f32 / SPLIT_LAUNCH_TICKS as f32;
-cell.x += cell.launch_dx * SPLIT_LAUNCH_SPEED * frac;
-cell.y += cell.launch_dy * SPLIT_LAUNCH_SPEED * frac;
-cell.launch_ticks -= 1;
-```
-- Speed decelerates linearly from `SPLIT_LAUNCH_SPEED` (16.0) to 0 over 12 ticks
-- Cell ignores normal movement input during launch
-- Clamped to map bounds after launch step
-
-### Push-Apart (Same-Player Cells)
-
-After movement, for each pair of same-player cells:
-- **Skip** if either cell is still launching (`launch_ticks > 0`)
-- **Skip** if both cells' merge timers are expired (both == 0) -- they will merge instead
-- If overlapping (`dist < ri + rj`):
-  - `overlap = (ri + rj) - dist`
-  - `push = overlap * 0.4`
-  - If coincident (`dist < 0.01`): use deterministic axis based on cell ID: `angle = (cell_i.id.wrapping_mul(7) as f32) * 0.01`, push along `(cos(angle), sin(angle))`
-  - Otherwise: push along `(dx/dist, dy/dist)` -- each cell moves `push` units in opposite directions
-- Re-clamp all cells to map bounds after all push operations
-
-### Merging
-
-After push-apart, for each pair of same-player cells:
-- Skip if either has mass < 0.1 (already merged)
-- Skip if either has `merge_timer > 0`
-- If overlapping (`dist_sq < (ri + rj)^2`):
-  - Absorb: `cell_i.mass += cell_j.mass`, `cell_j.mass = 0.0`
-- After all merges: `player.cells.retain(|c| c.mass > 0.1)`
-
-**Merge timer decrement:** Each cell's `merge_timer` is decremented by 1 each tick (during movement step).
-
-### Testing Phase 4
-1. Eat pellets until your mass is at least 35 (score shows 35+). Press Space. You should see your cell split into two halves. The new half should launch forward in the direction of your cursor, decelerating over ~0.6 seconds (12 ticks).
-2. After the launch, both cells should move independently toward your cursor. They should maintain visible separation (push-apart physics prevents them from overlapping while merge timer is active).
-3. Try pressing Space again while both cells are above mass 35. You should get 4 cells (each original splits again). Continue splitting -- you can have up to 16 cells maximum.
-4. With a cell below mass 35, pressing Space should do nothing (no split occurs).
-5. Wait 30 seconds with split cells while keeping them close together. When the merge timer expires and cells overlap, they should merge back into one cell. The merged cell should have the combined mass of both cells.
-6. During the launch phase, the launched cell should ignore your cursor direction and travel in a straight line. After launch completes, it should resume following your cursor.
-
----
-
-## Phase 5: Ejecting Mass, Viruses
-
-### Goal
-Implement mass ejection, ejected mass consumption, virus popping, and virus feeding.
-
-### Ejecting Mass (Level-Triggered, Bit 1)
-
-When `actions & 2 != 0` AND `player.eject_cooldown == 0`:
-1. Find largest cell with mass >= `MIN_MASS_EJECT` (35.0)
-2. Deduct `EJECT_MASS_COST` (16.0) from cell
-3. Spawn `EjectedMass`:
-   - Position: cell center + direction * (cell_radius + 5.0)
-   - Mass: `EJECT_PELLET_MASS` (13.0)
-   - Velocity: direction * `EJECT_SPEED` (10.0)
-   - `boost_ticks`: `EJECT_DECEL_TICKS` (20)
-   - Color: player's color index
-4. Set `player.eject_cooldown = EJECT_COOLDOWN_TICKS` (5)
-
-Cooldown decremented once per tick: `player.eject_cooldown = player.eject_cooldown.saturating_sub(1)`
-
-### Ejected Mass Movement
-
-```rust
-for ej in ejected.iter_mut() {
-    if ej.boost_ticks > 0 {
-        let frac = ej.boost_ticks as f32 / EJECT_DECEL_TICKS as f32;
-        ej.x += ej.vx * frac;
-        ej.y += ej.vy * frac;
-        ej.boost_ticks -= 1;
-        ej.x = ej.x.clamp(0.0, MAP_W);
-        ej.y = ej.y.clamp(0.0, MAP_H);
+function moveCellsToTarget(cells, dirX, dirY) {
+    // Compute center of mass
+    // Normalize direction
+    // Target = center + normalized_dir * CURSOR_DISTANCE
+    for (const c of cells) {
+        const dx = target.x - c.x, dy = target.y - c.y;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        if (dist > 1) {
+            const maxSpd = 4.4 * Math.pow(c.mass, -0.15);
+            const spd = maxSpd * Math.min(dist / CURSOR_DISTANCE, 1.0);
+            c.x = clamp(c.x + (dx / dist) * spd, c.radius, MAP_W - c.radius);
+            c.y = clamp(c.y + (dy / dist) * spd, c.radius, MAP_H - c.radius);
+        }
     }
 }
 ```
-Once `boost_ticks == 0`, ejected mass is static and consumable.
 
-### Ejected Mass Consumption
+### Snapshot Processing
 
-For each player cell, check all ejected mass:
-- Skip if `ej.boost_ticks > 0` (still moving)
-- If cell radius > ejected radius * `EAT_RATIO` (1.1) AND distance < `(r + er)`:
-  - Absorb mass, remove ejected
+#### Parsing
 
-### Virus Interaction
+Binary format is entity-type-length-value (see Network Protocol section). The parser reads the 16-byte header, then loops over entity blocks until `E_END` (0) or end of buffer. Unknown entity types are skipped using `count * perEntity` bytes.
 
-**Virus feeding (ejected mass -> virus):**
-- Only check ejected mass with `boost_ticks > 0` (still moving)
-- If distance between ejected and virus < `(virus_r + ejected_r)`:
-  - Increment `virus.fed_count`
-  - Remove the ejected mass
-  - If `fed_count >= 7`:
-    - Reset `fed_count = 0`
-    - Spawn new virus in the direction the ejected mass was traveling
-    - New virus position: `(virus.x + dir.x * 100.0, virus.y + dir.y * 100.0)`, clamped to `(50.0 .. MAP_W-50.0)`
+Returns: `{tick, camX, camY, zoom, cells, ejected, viruses, leaders, self_state}`
 
-**Virus popping (large cell -> virus):**
-- For each player cell with `radius > virus_radius`:
-  - If cell overlaps virus (`dist_sq < (r + virus_r)^2`):
-    - Pop: find the player's largest cell
-    - `fragment_count = min(MAX_CELLS - current_count, 8)`
-    - `frag_mass = largest_cell.mass / (fragment_count + 1)`
-    - Set largest cell's mass to `frag_mass`
-    - Create `fragment_count` new cells at same position
-    - Each fragment gets evenly-spaced angle: `angle = (i / fragment_count) * TAU`
-    - `launch_dx = cos(angle)`, `launch_dy = sin(angle)`
-    - `launch_ticks = SPLIT_LAUNCH_TICKS`, `merge_timer = MERGE_DELAY_TICKS`
-    - Remove the virus
+#### onSnapshot(raw)
 
-**Virus radius:** `mass_to_radius(VIRUS_MASS)` = `sqrt(100) * 5.0` = 50.0
+1. **Skip stale**: ignore if `snap.tick <= lastProcessedTick`.
+2. **Update visual targets for other players' cells**:
+   - New cells: snap to position immediately.
+   - Existing cells: update `tx, ty, tr` (smoothing happens in render loop).
+   - Remove cells not seen for 500ms.
+3. **Track packet loss**: if `tick > lastProcessedTick + 1`, count the gap as lost packets.
+4. **Update camera targets** from snapshot (`camX`, `camY`, `zoom`).
+5. **Update leaderboard** if new leaders present.
+6. **Self-state reconciliation**:
+   - Get server cells matching `myId`.
+   - If cells exist (alive):
+     - Save display positions by cellId for smooth continuity.
+     - Rebuild `myCells` from server state (recompute mass from radius).
+     - Replay unconfirmed inputs (discard inputs with `seq <= confirmed`).
+     - Restore display positions for exponential smoothing continuity.
+     - Update `lastMass` and `peakMass`.
+   - If `cellCount === 0` (dead):
+     - Set `alive = false`, clear `myCells`.
+     - Record `deathTime`. After `SPECTATE_DURATION` (3000ms), show death screen.
+7. **RTT measurement**: `smoothRtt = smoothRtt * 0.9 + (now - inputSendTimes[confirmed]) * 0.1`.
+8. **Adaptive interpolation delay**:
+   ```javascript
+   smoothInterval = smoothInterval * 0.9 + interval * 0.1;
+   smoothJitter = smoothJitter * 0.9 + jitter * 0.1;
+   interpDelay = clamp(smoothInterval + 2 * smoothJitter, INTERP_DELAY_MIN, INTERP_DELAY_MAX);
+   ```
+9. **Clock sync**: slow EWMA to resist RTT jitter:
+   ```javascript
+   measuredOffset = now - smoothRtt / 2 - snap.tick * TICK_MS;
+   clockOffset = clockOffset === null ? measuredOffset : clockOffset * 0.98 + measuredOffset * 0.02;
+   ```
+10. **Push to interpolation buffer** (capped at 30 entries).
 
-**Virus respawning:** `while viruses.len() < VIRUS_COUNT { viruses.push(random_virus()); }`
+#### Interpolation (getInterpState)
 
-### Testing Phase 5
-1. Eat pellets until your mass is at least 35. Press and hold W. A colored blob (13 mass, matching your cell color) should eject in the direction of your cursor. Your score should drop by 16 (the cost is 16, the blob is 13 -- 3 mass is lost).
-2. The ejected blob should decelerate and stop after ~1 second (20 ticks). It should render at 80% opacity.
-3. Release W and re-hold it. Ejection has a cooldown of 5 ticks (250ms) between each blob. You should see blobs fire at ~4 per second, not every tick.
-4. Grow larger (mass > ~57, radius > ~37.8 which exceeds ejected blob radius * 1.1). Move over a stopped ejected blob -- your cell should absorb it and grow.
-5. Find a green spiky virus (they look like green circles with 20 spikes). Eject 7 blobs into it from the same direction. After the 7th blob, a new virus should spawn in the direction you were ejecting.
-6. Grow until your cell radius exceeds the virus radius (~50 game units, mass ~100). Move your cell into a virus. Your largest cell should explode into up to 9 fragments (1 original + up to 8 new), all launched outward in evenly-spaced angles. All fragments get 30-second merge timers.
+Given `renderTime = now - interpDelay`:
 
----
+1. Find two bracketing snapshots where `a.time <= renderTime < b.time`.
+2. Compute interpolation factor `t = (renderTime - a.time) / (b.time - a.time)`.
+3. If no bracket found, extrapolate from the two most recent snapshots (capped at `EXTRAP_MAX_MS`).
+4. If only one snapshot, use it directly (`t = 1`).
 
-## Phase 6: Player Eating, Kill Events, Death
+### Rendering Pipeline
 
-### Goal
-Implement cross-player eating, death handling, kill feed, death screen with spectating.
-
-### Spatial Grid
-
-```rust
-struct SpatialGrid {
-    cells: HashMap<(i32, i32), Vec<(u64, usize)>>, // (player_id, cell_index)
-}
-```
-- `GRID_SIZE = 200.0` (25x25 grid on 5000x5000 map)
-- `key(x, y)`: `((x / GRID_SIZE) as i32, (y / GRID_SIZE) as i32)`
-- `nearby(x, y)`: returns all entries in the 3x3 neighborhood around the key
-
-Built fresh each tick from all player cells.
-
-### Player Eating Logic
-
-For each player cell, check `grid.nearby()`:
-- Skip same-player cells
-- If `attacker_radius > victim_radius * EAT_RATIO` (1.1):
-  - If `distance < attacker_radius - victim_radius * EAT_OVERLAP` (0.6):
-    - Record eat event: `(eater_pid, eater_ci, victim_pid, victim_ci)`
-
-**Applying eat events:**
-1. Deduplicate (a cell can only be eaten once)
-2. Transfer mass: `eater_cell.mass += victim_cell.mass`
-3. Mark eaten cells for removal
-4. If victim player has no cells left: collect kill feed entry
-
-**Kill feed broadcast:** `!event:eat:{eater_name}:{victim_name}`
-
-**Spectating after death:**
-- Set `client.killed_by = Some(killer_id)` on the victim's `ClientHandle`
-- Server continues building snapshots for dead clients using the killer's camera position
-- Client shows game over screen after `SPECTATE_DURATION` (3000ms)
-
-**Dead player removal:**
-- Remove from `world.players`
-- Client detects death via `self_state.cellCount === 0`
-
-**Leave events:** `!event:leave:{name}` (when grace period expires)
-
-### Reliable Stream Message Format (Complete)
-
-**Server -> Client:**
-```
-!id:<player_id>:<session_token>\n
-!pellets:id:x:y:color;id:x:y:color;...\n
-!pellet:spawn:<id>:<x>:<y>:<color>\n
-!pellet:eat:<id>\n
-!name:<player_id>:<name>\n
-!event:eat:<eater_name>:<victim_name>\n
-!event:leave:<player_name>\n
-!error:room_full\n
-!error:server_full\n
-!error:invalid_token\n
-<player_name>: <chat message>\n
-```
-
-**Client -> Server:**
-```
-!room:<room_name>:<player_name>\n
-!reconnect:<token>\n
-<chat message>\n
-```
-
-**Event channel:** `broadcast::Sender<(u64, String)>` with capacity 256.
-- `sender_id = u64::MAX` for system messages (pellets, kills, names, leaves)
-- `sender_id = player_id` for chat
-- Event forwarder skips messages where `sender_id == own_id` (don't echo back)
-
-### Client Kill Feed
+`requestAnimationFrame` loop. Frame-rate-independent smoothing factors:
 
 ```javascript
-const killFeed = []; // [{text, color, time}]
-const KILL_FEED_MAX = 5, KILL_FEED_DURATION = 4000;
+const cellAlpha = 1 - Math.pow(0.5, dt / SMOOTH_HALFLIFE_MS);    // 60ms halflife
+const camAlpha = 1 - Math.pow(0.5, dt / 40);                      // 40ms halflife
+const zoomAlpha = 1 - Math.pow(0.5, dt / 80);                     // 80ms halflife
 ```
 
-- `!event:eat:` -> `"{eater} ate {victim}"`, yellow if involves local player, white otherwise
-- `!event:leave:` -> `"{name} left"` in gray
-- Rendered top-left, semi-transparent background per entry
-- Fade out over last 1000ms of duration
+#### Draw Order
 
-### Play Again Flow
+1. **Clear**: fill with `#f2fbf2` (light green).
+2. **Grid** (screen space): lines every `GRID_SPACING` (40) game units, computed from visible range. Color `#c8c8c8`.
+3. **Map border** (own transform): `strokeRect(0, 0, MAP_W, MAP_H)`, color `#333333`, lineWidth 8.
+4. **Pellets** (screen space, manually transformed): draw from `pellets` Map. Each is a circle at radius `5 * zoom`. Skip if off-screen or `sr < 0.5`. Color from `PELLET_COLORS[color % 8]`.
+5. **World transform**: `translate(canvas.width/2, canvas.height/2), scale(zoom), translate(-camX, -camY)`.
+6. **Ejected mass** (from latest snapshot): semi-transparent (`globalAlpha = 0.8`), colored circles.
+7. **Viruses** (from latest snapshot): green spiky circles with 20 spikes, alternating inner/outer radius (0.85/1.15 of `massToRadius(100)`), `globalAlpha = 0.6`.
+8. **Other players' cells**: exponential smoothing toward target positions:
+   ```javascript
+   vis.x += (vis.tx - vis.x) * cellAlpha;
+   vis.y += (vis.ty - vis.y) * cellAlpha;
+   vis.radius += (vis.tr - vis.radius) * cellAlpha;
+   ```
+   Sorted by radius ascending (smallest drawn first). Bodies drawn first, then names in a second pass.
+9. **Own cells**: velocity-extrapolated display smoothing:
+   ```javascript
+   const ownAlpha = 1 - Math.pow(0.5, dt / 30);  // 30ms halflife
+   const tickElapsed = clamp((now - lastPredictTime) / TICK_MS, 0, 2);
+   const extX = c.x + (c.vx ?? 0) * tickElapsed;
+   const extY = c.y + (c.vy ?? 0) * tickElapsed;
+   c.displayX = (c.displayX ?? extX) + (extX - (c.displayX ?? extX)) * ownAlpha;
+   c.displayY = (c.displayY ?? extY) + (extY - (c.displayY ?? extY)) * ownAlpha;
+   ```
+   Sorted by radius ascending. Bodies drawn first, then names in a second pass.
+10. **Restore transform**.
+11. **HUD elements** (screen space): kill feed, leaderboard, minimap, score, HUD stats, touch buttons.
 
-On "Play Again" click:
-1. Reset all client state (peakMass, myCells, inputBuffer, interpBuffer, clockOffset)
-2. Clear `sessionToken`
-3. Close active WebTransport connection
-4. The `main()` reconnect loop restarts with a fresh connection
+#### Cell Drawing (drawCell)
 
-### Testing Phase 6
-1. Open two browser tabs and join the same room. Grow one cell significantly larger than the other (at least 1.1x the victim's radius).
-2. Move the larger cell to overlap the smaller one (the attacker must overlap past 60% of the victim's radius: `distance < attacker_radius - victim_radius * 0.6`). The smaller cell should be consumed.
-3. The victim's score should be added to the attacker's mass. The attacker's cell should visibly grow.
-4. In the top-left corner of both screens, a kill feed entry should appear: "{attacker_name} ate {victim_name}". On the victim's screen, the text should be yellow if the victim is the local player.
-5. On the victim's screen: the camera should follow the killer's perspective for 3 seconds (spectating). During this time, the victim sees the game world from the killer's viewpoint.
-6. After 3 seconds, the death screen overlay should appear with dark semi-transparent background, "Game Over" title, final score, peak mass, and a green "Play Again" button.
-7. Click "Play Again". The death overlay should disappear, and after a brief reconnection, a new cell should spawn at a random position with starting mass.
-8. Verify that after "Play Again", the old session token is cleared (fresh connection, not reconnect).
+Each cell is drawn with:
+- Fill color from `CELL_COLORS[colorIdx % 12]`.
+- Stroke (border) with darkened color (`* 0.7` per channel), lineWidth `max(3, radius * 0.06)`.
+- **Wobble physics**: if `cellId != null && screenR > WOBBLE_MIN_SCREEN_R` (12), use `drawWobbleCell`. Otherwise, simple `arc()`.
+- **Name text**: if `screenRadius > 20`, draw bold text with font size `max(12, radius * 0.4)`, black outline (lineWidth 3), white fill.
 
----
+#### Wobble/Jelly Physics (drawWobbleCell)
 
-## Phase 7: Bot AI
+Each cell has persistent wobble phases (per cellId): `WOBBLE_POINTS` (30) points, each with 3 values: `phase`, `freq` (1.5-3.5 Hz), `amplitude` (0.4-1.0).
 
-### Goal
-Implement server-side AI bots to fill rooms to `MIN_PLAYERS` (20).
-
-### Bot Lifecycle
-
-In `tick_room()`, after all physics:
-
-**Spawn bots:**
-```rust
-while total + (players.len() - total) < MIN_PLAYERS && players.len() < MIN_PLAYERS {
-    let bot_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let name_idx = bot_id as usize % BOT_NAMES.len();
-    let color = (bot_id % 12) as u8;
-    let mut bot = Player::new(BOT_NAMES[name_idx].to_string(), color);
-    bot.is_bot = true;
-    bot.wander_dx = angle.cos();   // random initial direction
-    bot.wander_dy = angle.sin();
-    bot.wander_ticks = (rand_f32() * BOT_WANDER_TICKS as f32) as u32 + 20;
-    // Broadcast name
-    room.event_tx.send((u64::MAX, format!("!name:{bot_id}:{}", BOT_NAMES[name_idx])));
-    players.insert(bot_id, bot);
-}
-```
-
-**Remove excess bots:** When total players > `MIN_PLAYERS` and bots exist, remove the smallest bot:
-```rust
-if total > MIN_PLAYERS && bot_count > 0 {
-    let remove_id = players.iter()
-        .filter(|(_, p)| p.is_bot)
-        .min_by(|(_, a), (_, b)| a.total_mass().partial_cmp(&b.total_mass()).unwrap())
-        .map(|(&id, _)| id);
-    // remove + broadcast !event:leave
-}
-```
-
-**Key:** Bots do NOT have `ClientHandle`s. No snapshots are built for them. They exist only in the `World`.
-
-### Bot AI (Per Tick)
-
-**AI cooldown:** Bot only re-evaluates every 5 ticks (250ms):
-```rust
-bot.ai_cooldown = bot.ai_cooldown.saturating_sub(1);
-if bot.ai_cooldown > 0 { continue; }
-bot.ai_cooldown = 5;
-```
-Between evaluations, the bot continues moving in the last-set direction.
-
-**Pre-compute:**
-- `other_cells`: all cells from all players `(pid, x, y, radius, is_bot)`
-- `pellet_positions`: all pellet `(x, y)` positions
-- `(bx, by)` = bot's center of mass
-- `br` = bot's largest cell radius
-
-**Priority 1: Flee** from larger nearby cells
-```rust
-for &(pid, cx, cy, cr, _) in &other_cells {
-    if pid == bot_id { continue; }
-    let dist = distance(bx, by, cx, cy);
-    if dist < BOT_FLEE_RANGE && cr > br * 1.2 {
-        flee_dx -= dx / dist.max(1.0);  // accumulate flee vector
-        flee_dy -= dy / dist.max(1.0);
-        flee = true;
-    }
-}
-// Normalize and set as direction
-```
-
-**Priority 2: Chase** smaller player cells (non-bot targets only)
-```rust
-for &(pid, cx, cy, cr, is_bot_target) in &other_cells {
-    if pid == bot_id || is_bot_target { continue; }  // skip self and other bots
-    if dist < best_dist && br > cr * EAT_RATIO {
-        best_dist = dist;
-        chase_target = Some((dx, dy, dist));
-    }
-}
-```
-- If chasing and within `SPLIT_LAUNCH_SPEED * SPLIT_LAUNCH_TICKS * 2.0` distance: 5% chance to split (`rand_f32() < 0.05`, set `action |= 1`)
-
-**Priority 3: Seek** nearest pellet within `BOT_PELLET_RANGE` (200.0)
-
-**Priority 4: Wander** -- random direction, hold for `wander_ticks`:
-```rust
-if bot.wander_ticks == 0 {
-    let angle = rand_f32() * TAU;
-    bot.wander_dx = angle.cos();
-    bot.wander_dy = angle.sin();
-    bot.wander_ticks = (rand_f32() * BOT_WANDER_TICKS as f32) as u32 + 20;
-}
-bot.target_x = bot.wander_dx;
-bot.target_y = bot.wander_dy;
-```
-
-`wander_ticks` decremented by 5 each AI evaluation (not 1).
-
-**Edge-triggered action clearing:**
-After setting `bot.prev_actions = action`, the split flag is cleared by the same `player.prev_actions &= !1u8` that runs for all players after input processing.
-
-### Bot Names (15 names, cycled by bot_id)
-
-```
-"Munch", "Blob", "NomNom", "Chomper", "Jelly",
-"Dot", "Splat", "Goober", "Nibble", "Morsel",
-"Snack", "Gulp", "Bloop", "Ooze", "Wiggles"
-```
-
-### Testing Phase 7
-1. Start the server and join a room. You should see 19 bots already present (MIN_PLAYERS = 20, you are player 20). Their names cycle through the 15 bot names: "Munch", "Blob", "NomNom", etc. They appear on the leaderboard.
-2. Watch the bots for 10-20 seconds. They should be moving purposefully -- seeking nearby pellets, not standing still. Their movement should change direction every ~3 seconds (60 wander ticks, AI re-evaluates every 5 ticks).
-3. Grow larger than a bot. The bot should flee from you when you get within 300 game units (BOT_FLEE_RANGE). Its direction should be away from you.
-4. Grow a small cell near a larger bot. The bot should chase your smaller cell when within 250 game units (BOT_CHASE_RANGE), but only chase human players (bots don't chase other bots).
-5. Watch a bot that is chasing a smaller player. There is a 5% chance per AI evaluation that the bot will split while chasing if within split-launch range.
-6. Open a second browser tab and join. The total should now be 21 -- the server should remove the smallest bot, bringing total back to 20. Verify the kill feed shows "{bot_name} left".
-
----
-
-## Phase 8: Client Polish (Interpolation, Prediction, HUD, Touch, Camera)
-
-### Goal
-Implement all client rendering, interpolation, camera system, HUD elements, touch input, and visual polish.
-
-### Color Palettes
-
+For each boundary point:
 ```javascript
-const CELL_COLORS = [
-  "#ff1a1a","#33ff33","#3333ff","#ffff33",
-  "#ff33ff","#33ffff","#ff8800","#ff3388",
-  "#88ff33","#3388ff","#ff5533","#8833ff"
-];  // 12 colors, assigned by player color index
-
-const PELLET_COLORS = [
-  "#ff0000","#ff7700","#ffff00","#00ff00",
-  "#00ffff","#0077ff","#ff00ff","#ff0077"
-];  // 8 colors
+offset = radius * WOBBLE_AMP * relativeAmp * sin(time * freq + phase);
+r = radius + offset;
+px = x + cos(angle) * r;
+py = y + sin(angle) * r;
 ```
 
-### Complete Drawing Functions Reference
+Points are connected with quadratic bezier curves through midpoints to create a smooth closed path.
 
-This section documents every drawing function in the client. Implement them exactly as shown.
+Pre-allocated scratch buffers (`Float32Array`) avoid per-frame GC.
 
-**Helper: `darkenColor(hex, factor)`**
-Darkens a hex color by a multiplication factor (0.7 = 70% brightness). Used for cell outlines.
-```javascript
-function darkenColor(hex, factor) {
-  const r = parseInt(hex.slice(1,3), 16);
-  const g = parseInt(hex.slice(3,5), 16);
-  const b = parseInt(hex.slice(5,7), 16);
-  return `rgb(${(r*factor)|0},${(g*factor)|0},${(b*factor)|0})`;
-}
-```
+#### Virus Drawing (drawVirus)
 
-**Helper: `massToRadius(m)`**
-```javascript
-function massToRadius(m) { return Math.sqrt(m) * RADIUS_FACTOR; }
-```
+20 spikes, alternating radius: `baseR * 1.15` (outer) and `baseR * 0.85` (inner) where `baseR = massToRadius(100)`. Color: `#33ff33` fill, `#20cc20` stroke, `globalAlpha = 0.6`.
 
-**`drawGrid()`** -- Screen-space grid (not using canvas transform). Uses manual coordinate conversion for sharp pixel-aligned lines.
-```javascript
-function drawGrid() {
-  ctx.strokeStyle = "#c8c8c8";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  const left = camX - canvas.width / 2 / zoom;
-  const right = camX + canvas.width / 2 / zoom;
-  const top_ = camY - canvas.height / 2 / zoom;
-  const bottom = camY + canvas.height / 2 / zoom;
-  const startX = Math.floor(left / GRID_SPACING) * GRID_SPACING;
-  const startY = Math.floor(top_ / GRID_SPACING) * GRID_SPACING;
-  for (let x = startX; x <= right; x += GRID_SPACING) {
-    const sx = ((x - camX) * zoom + canvas.width / 2) | 0;
-    ctx.moveTo(sx + 0.5, 0);
-    ctx.lineTo(sx + 0.5, canvas.height);
-  }
-  for (let y = startY; y <= bottom; y += GRID_SPACING) {
-    const sy = ((y - camY) * zoom + canvas.height / 2) | 0;
-    ctx.moveTo(0, sy + 0.5);
-    ctx.lineTo(canvas.width, sy + 0.5);
-  }
-  ctx.stroke();
-}
-```
-Key details: `| 0` truncates to integer for pixel-sharp lines. `+ 0.5` centers on the pixel (canvas lines straddle pixel boundaries).
+#### Leaderboard
 
-**`drawMapBorder()`** -- Uses its own canvas transform (save/restore) separate from the main world transform.
-```javascript
-function drawMapBorder() {
-  ctx.save();
-  ctx.translate(canvas.width / 2, canvas.height / 2);
-  ctx.scale(zoom, zoom);
-  ctx.translate(-camX, -camY);
-  ctx.strokeStyle = "#333333";
-  ctx.lineWidth = 8;
-  ctx.strokeRect(0, 0, MAP_W, MAP_H);
-  ctx.restore();
-}
-```
+Top-right corner, 200px wide. Header "Leaderboard", then up to 10 entries showing rank and name. If the local player is not in top 10, their rank is computed and replaces the 10th slot. Self is highlighted with `rgba(255,255,255,0.2)` background and yellow text (`#ffff44`).
 
-**`drawPellets()`** -- Rendered in screen space (manual transform, NOT using canvas transform). This is a performance optimization since there are 1000 pellets.
-```javascript
-function drawPellets() {
-  for (const [, p] of pellets) {
-    const sx = (p.x - camX) * zoom + canvas.width / 2;
-    const sy = (p.y - camY) * zoom + canvas.height / 2;
-    const sr = 5 * zoom;
-    if (sr < 0.5) continue;  // too small to see
-    if (sx + sr < 0 || sx - sr > canvas.width || sy + sr < 0 || sy - sr > canvas.height) continue;  // off-screen
-    ctx.beginPath();
-    ctx.arc(sx, sy, Math.max(sr, 1), 0, Math.PI * 2);
-    ctx.fillStyle = PELLET_COLORS[p.color % PELLET_COLORS.length];
-    ctx.fill();
-  }
-}
-```
-Key details: Pellets have a fixed screen radius of `5 * zoom` (not based on mass). The off-screen culling check is essential for performance.
+#### Minimap
 
-**`drawCell(x, y, radius, colorIdx, name, showName)`** -- Renders a player cell with fill, darkened outline, and optional name.
-```javascript
-function drawCell(x, y, radius, colorIdx, name, showName) {
-  const color = CELL_COLORS[colorIdx % CELL_COLORS.length];
-  ctx.beginPath();
-  ctx.arc(x, y, radius, 0, Math.PI * 2);
-  ctx.fillStyle = color;
-  ctx.fill();
-  ctx.strokeStyle = darkenColor(color, 0.7);
-  ctx.lineWidth = Math.max(3, radius * 0.06);
-  ctx.stroke();
-  if (showName && name) {
-    const screenRadius = radius * zoom;
-    if (screenRadius > 20) {
-      const fontSize = Math.max(12, radius * 0.4);
-      ctx.font = `bold ${fontSize}px sans-serif`;
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = "#000";
-      ctx.strokeText(name, x, y);
-      ctx.fillStyle = "#fff";
-      ctx.fillText(name, x, y);
-    }
-  }
-}
-```
-Key details: Outline lineWidth scales with radius (0.06x), minimum 3px. Name text uses black stroke + white fill for readability. Name only shows if `screenRadius > 20`.
+Bottom-right corner, 150x150px. Semi-transparent black background. Shows map boundary and own position as a colored dot (size scaled by mass, clamped 3..10).
 
-**`drawVirus(x, y)`** -- Spiky green polygon with 20 spikes, semi-transparent.
-```javascript
-function drawVirus(x, y) {
-  const SPIKES = 20;
-  const baseR = massToRadius(100);  // sqrt(100) * 5 = 50 game units
-  ctx.globalAlpha = 0.6;
-  ctx.fillStyle = "#33ff33";
-  ctx.strokeStyle = "#20cc20";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  for (let i = 0; i <= SPIKES * 2; i++) {
-    const angle = (i / (SPIKES * 2)) * Math.PI * 2;
-    const r = (i % 2 === 0) ? baseR * 1.15 : baseR * 0.85;
-    const px = x + Math.cos(angle) * r;
-    const py = y + Math.sin(angle) * r;
-    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-  }
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-  ctx.globalAlpha = 1.0;
-}
-```
-Key details: 40 vertices (20 spikes * 2), alternating between outer (1.15x) and inner (0.85x) radius. `globalAlpha` must be restored to 1.0 after drawing.
+#### Kill Feed
 
-**`drawLeaderboard()`** -- Top-right corner scoreboard.
-```javascript
-function drawLeaderboard() {
-  const x = canvas.width - 210, y = 10, w = 200;
-  const rowH = 22, headerH = 30;
-  const inTop10 = leaderboard.some(e => e.id === myId);
-  let myRank = -1;
-  let displayList = [...leaderboard];
-  if (!inTop10 && myId !== null && alive && lastMass > 0) {
-    myRank = leaderboard.filter(e => e.mass > lastMass).length + 1;
-    if (displayList.length >= 10) {
-      displayList[9] = {id: myId, mass: lastMass, rank: myRank};
-    } else {
-      displayList.push({id: myId, mass: lastMass, rank: myRank});
-    }
-  }
-  const h = headerH + displayList.length * rowH + 8;
-  ctx.fillStyle = "rgba(0,0,0,0.4)";
-  ctx.beginPath();
-  ctx.roundRect(x, y, w, h, 4);
-  ctx.fill();
-  ctx.fillStyle = "#fff";
-  ctx.font = "bold 14px sans-serif";
-  ctx.textAlign = "center";
-  ctx.fillText("Leaderboard", x + w / 2, y + 20);
-  ctx.font = "13px sans-serif";
-  ctx.textAlign = "left";
-  for (let i = 0; i < displayList.length; i++) {
-    const entry = displayList[i];
-    const ey = y + headerH + i * rowH;
-    const rank = entry.rank || (i + 1);
-    const isSelf = entry.id === myId;
-    if (isSelf) {
-      ctx.fillStyle = "rgba(255,255,255,0.2)";
-      ctx.fillRect(x + 4, ey, w - 8, rowH);
-    }
-    ctx.fillStyle = isSelf ? "#ffff44" : "#fff";
-    const name = nameCache.get(entry.id) || `Player ${entry.id}`;
-    ctx.fillText(`${rank}. ${name}`, x + 12, ey + 16);
-  }
-}
-```
-Key details: If the local player is not in the top 10, their computed rank replaces the 10th entry. Own entry has a white semi-transparent row highlight and yellow text.
+Top-left corner. Up to `KILL_FEED_MAX` (5) entries, each lasting `KILL_FEED_DURATION` (4000ms). Entries involving the local player are yellow, others white. Fades out over last 1000ms.
 
-**`drawMinimap()`** -- Bottom-right minimap.
-```javascript
-function drawMinimap() {
-  const size = 150;
-  const mx = canvas.width - size - 10;
-  const my = canvas.height - size - 10;
-  const scale = size / Math.max(MAP_W, MAP_H);
-  ctx.fillStyle = "rgba(0,0,0,0.3)";
-  ctx.fillRect(mx, my, size, size);
-  ctx.strokeStyle = "rgba(255,255,255,0.4)";
-  ctx.lineWidth = 1;
-  ctx.strokeRect(mx, my, size, size);
-  ctx.strokeStyle = "#fff";
-  ctx.strokeRect(mx, my, MAP_W * scale, MAP_H * scale);
-  if (myCells.length > 0) {
-    let totalMass = 0, cx = 0, cy = 0;
-    for (const c of myCells) { cx += c.x * c.mass; cy += c.y * c.mass; totalMass += c.mass; }
-    cx /= totalMass; cy /= totalMass;
-    const dotSize = clamp(totalMass / 100, 3, 10);
-    ctx.beginPath();
-    ctx.arc(mx + cx * scale, my + cy * scale, dotSize, 0, Math.PI * 2);
-    ctx.fillStyle = myCells[0] ? CELL_COLORS[myCells[0].color % CELL_COLORS.length] : "#fff";
-    ctx.fill();
-  }
-}
-```
+#### Score Display
 
-**`drawKillFeed()`** -- Top-left kill event log.
-```javascript
-function drawKillFeed() {
-  const now = performance.now();
-  while (killFeed.length > 0 && now - killFeed[0].time > KILL_FEED_DURATION) killFeed.shift();
-  if (killFeed.length === 0) return;
-  const x = 10, startY = 10, rowH = 24;
-  ctx.font = "13px sans-serif";
-  ctx.textAlign = "left";
-  for (let i = 0; i < killFeed.length; i++) {
-    const entry = killFeed[i];
-    const age = now - entry.time;
-    const alpha = age > KILL_FEED_DURATION - 1000 ? (KILL_FEED_DURATION - age) / 1000 : 1;
-    const y = startY + i * rowH;
-    const w = ctx.measureText(entry.text).width + 16;
-    ctx.globalAlpha = alpha * 0.5;
-    ctx.fillStyle = "#000";
-    ctx.beginPath();
-    ctx.roundRect(x, y, w, 20, 3);
-    ctx.fill();
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = entry.color;
-    ctx.fillText(entry.text, x + 8, y + 15);
-  }
-  ctx.globalAlpha = 1.0;
-}
-```
-Key details: Each entry fades out over the last 1000ms of its 4000ms lifetime. Background alpha is 50% of text alpha.
+Bottom center. Bold 20px text "Score: {mass}" with black outline and white fill.
 
-**`drawScore()`** -- Bottom-center score display.
-```javascript
-function drawScore() {
-  const text = `Score: ${lastMass}`;
-  ctx.font = "bold 20px sans-serif";
-  ctx.textAlign = "center";
-  ctx.lineWidth = 3;
-  ctx.strokeStyle = "#000";
-  ctx.strokeText(text, canvas.width / 2, canvas.height - 20);
-  ctx.fillStyle = "#fff";
-  ctx.fillText(text, canvas.width / 2, canvas.height - 20);
-}
-```
+#### HUD Stats
 
-**`drawHUD()`** -- Bottom-left network stats panel.
-```javascript
-function drawHUD() {
-  const loss = packetCount > 0 ? (lostPackets / (packetCount + lostPackets) * 100) : 0;
-  const x = 10, y = canvas.height - 100;
-  ctx.fillStyle = "rgba(0,0,0,0.4)";
-  ctx.beginPath();
-  ctx.roundRect(x, y, 160, 88, 4);
-  ctx.fill();
-  ctx.font = "11px monospace"; ctx.textAlign = "left";
-  ctx.fillStyle = "#0f0";
-  ctx.fillText(`RTT: ${Math.round(smoothRtt)}ms`, x + 8, y + 16);
-  ctx.fillText(`Loss: ${loss.toFixed(1)}%`, x + 8, y + 30);
-  ctx.fillText(`Interp: ${Math.round(interpDelay)}ms`, x + 8, y + 44);
-  const bp = serverStats.budgetPct;
-  ctx.fillStyle = bp > 80 ? "#f44" : bp > 50 ? "#ff0" : "#0f0";
-  ctx.fillText(`Srv: ${bp.toFixed(1)}% ${serverStats.tickUs}us`, x + 8, y + 60);
-  ctx.fillStyle = "#0f0";
-  const memStr = serverStats.memKb > 1024 ? `${(serverStats.memKb / 1024).toFixed(1)}MB` : `${serverStats.memKb}KB`;
-  ctx.fillText(`${serverStats.players}p | ${memStr}`, x + 8, y + 74);
-}
-```
-
-**`drawTouchButtons()`** -- Mobile touch buttons (only on touch devices).
-```javascript
-function drawTouchButtons() {
-  if (!isTouchDevice) return;
-  updateTouchBtnPositions();
-  ctx.globalAlpha = 0.3;
-  ctx.beginPath();
-  ctx.arc(splitBtnPos.x, splitBtnPos.y, TOUCH_BTN_R, 0, Math.PI * 2);
-  ctx.fillStyle = "#fff";
-  ctx.fill();
-  ctx.strokeStyle = "#aaa";
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(ejectBtnPos.x, ejectBtnPos.y, TOUCH_BTN_R, 0, Math.PI * 2);
-  ctx.fillStyle = ejectHeld ? "#8f8" : "#fff";
-  ctx.fill();
-  ctx.strokeStyle = "#aaa";
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  ctx.globalAlpha = 0.7;
-  ctx.fillStyle = "#333";
-  ctx.font = "bold 14px sans-serif";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText("Split", splitBtnPos.x, splitBtnPos.y);
-  ctx.fillText("Eject", ejectBtnPos.x, ejectBtnPos.y);
-  ctx.globalAlpha = 1.0;
-}
-```
-Key details: Buttons render at 30% opacity, labels at 70%. Eject button turns green (`#8f8`) when held.
-
-### Main Render Function Order
-
-The `render()` function is called via `requestAnimationFrame`. The drawing order is critical for correct layering (back to front).
-
-```javascript
-function render() {
-  const now = performance.now();
-
-  // 1. Smooth camera toward server targets
-  camX += (targetCamX - camX) * 0.1;
-  camY += (targetCamY - camY) * 0.1;
-  zoom += (targetZoom - zoom) * 0.05;
-
-  // 2. Clear canvas with background color
-  ctx.fillStyle = "#f2fbf2";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  // 3. Grid (screen space, not transformed)
-  drawGrid();
-
-  // 4. Map border (uses its own save/restore transform)
-  drawMapBorder();
-
-  // 5. Pellets (screen space, manually transformed for performance)
-  drawPellets();
-
-  // 6. Apply world transform for remaining entities
-  ctx.save();
-  ctx.translate(canvas.width / 2, canvas.height / 2);
-  ctx.scale(zoom, zoom);
-  ctx.translate(-camX, -camY);
-
-  // 7. Ejected mass (from latest snapshot, globalAlpha = 0.8)
-  // 8. Viruses (from latest snapshot)
-  // 9. Other players' cells (exponential smoothing, sorted by radius ascending)
-  // 10. Other players' names (separate pass, only if screenRadius > 20)
-  // 11. Own cells (predicted, inter-tick lerped, sorted by radius ascending)
-  // 12. Own names (separate pass)
-
-  ctx.restore();
-
-  // 13. HUD elements (screen space)
-  drawKillFeed();
-  drawLeaderboard();
-  drawMinimap();
-  drawScore();
-  drawHUD();
-  drawTouchButtons();
-
-  requestAnimationFrame(render);
-}
-requestAnimationFrame(render);  // initial call
-```
-
-**Why names are drawn in a separate pass:** Names must render on top of all cells. If you draw name+cell together, a cell drawn later could overlap and cover a name drawn earlier.
-
-**Why other cells are sorted by radius ascending:** Smaller cells draw first (behind), larger cells draw on top. This matches the game's visual hierarchy where larger cells are dominant.
-
-### Render Loop Detail: World-Transform Section (Steps 7-12)
-
-This is the exact code for the world-transformed section of the render loop, between `ctx.save()` and `ctx.restore()`:
-
-```javascript
-// 7. Ejected mass (latest snapshot only -- they move too fast to interpolate)
-const latest = interpBuffer.length > 0 ? interpBuffer[interpBuffer.length - 1] : null;
-if (latest) {
-  for (const ej of latest.ejected) {
-    ctx.globalAlpha = 0.8;
-    ctx.beginPath();
-    ctx.arc(ej.x, ej.y, ej.radius, 0, Math.PI * 2);
-    ctx.fillStyle = CELL_COLORS[ej.color % CELL_COLORS.length];
-    ctx.fill();
-    ctx.globalAlpha = 1.0;
-  }
-  // 8. Viruses
-  for (const v of latest.viruses) {
-    drawVirus(v.x, v.y);
-  }
-}
-
-// 9+10. Other players' cells with exponential smoothing
-const otherCells = [];
-for (const [cellId, vis] of cellVisuals) {
-  if (vis.tx !== undefined) {
-    vis.x += (vis.tx - vis.x) * CELL_SMOOTH;
-    vis.y += (vis.ty - vis.y) * CELL_SMOOTH;
-    vis.radius += (vis.tr - vis.radius) * CELL_SMOOTH;
-  }
-  otherCells.push(vis);
-}
-otherCells.sort((a, b) => a.radius - b.radius);
-// Draw circles first
-for (const c of otherCells) {
-  drawCell(c.x, c.y, c.radius, c.color, null, false);
-}
-// Then names on top
-for (const c of otherCells) {
-  const name = nameCache.get(c.owner) || `${c.owner}`;
-  const screenR = c.radius * zoom;
-  if (screenR > 20 && name) {
-    const fontSize = Math.max(12, c.radius * 0.4);
-    ctx.font = `bold ${fontSize}px sans-serif`;
-    ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.lineWidth = 3; ctx.strokeStyle = "#000";
-    ctx.strokeText(name, c.x, c.y);
-    ctx.fillStyle = "#fff";
-    ctx.fillText(name, c.x, c.y);
-  }
-}
-
-// 11+12. Own cells with prediction and inter-tick lerp
-if (alive && myCells.length > 0) {
-  const t = clamp((now - tickTime) / TICK_MS, 0, 1);
-  const sorted = [...myCells].sort((a, b) => a.radius - b.radius);
-  // Draw circles
-  for (const c of sorted) {
-    const dx = lerp(c.prevX ?? c.x, c.x, t);
-    const dy = lerp(c.prevY ?? c.y, c.y, t);
-    drawCell(dx, dy, c.radius, c.color, null, false);
-  }
-  // Draw names on top
-  for (const c of sorted) {
-    const dx = lerp(c.prevX ?? c.x, c.x, t);
-    const dy = lerp(c.prevY ?? c.y, c.y, t);
-    const screenR = c.radius * zoom;
-    if (screenR > 20) {
-      const fontSize = Math.max(12, c.radius * 0.4);
-      ctx.font = `bold ${fontSize}px sans-serif`;
-      ctx.textAlign = "center"; ctx.textBaseline = "middle";
-      ctx.lineWidth = 3; ctx.strokeStyle = "#000";
-      ctx.strokeText(myName, dx, dy);
-      ctx.fillStyle = "#fff";
-      ctx.fillText(myName, dx, dy);
-    }
-  }
-}
-```
-
-Note: Own cells draw `myName` for their name text, while other cells use `nameCache.get(c.owner)`.
-
-### Camera System
-
-**Server computes camera per-client:** center of mass, zoom, viewport radius.
-
-**Client smoothing:**
-```javascript
-camX += (targetCamX - camX) * 0.1;
-camY += (targetCamY - camY) * 0.1;
-zoom += (targetZoom - zoom) * 0.05;
-```
-
-**World transform for rendering:**
-```javascript
-ctx.save();
-ctx.translate(canvas.width / 2, canvas.height / 2);
-ctx.scale(zoom, zoom);
-ctx.translate(-camX, -camY);
-// ... draw world entities ...
-ctx.restore();
-```
-
-### Other Players: Exponential Smoothing
-
-Instead of snapshot-matching interpolation, each cell is independently smoothed:
-
-```javascript
-const cellVisuals = new Map(); // cellId -> {x, y, radius, color, owner, lastSeen, tx, ty, tr}
-const CELL_SMOOTH = 0.25;
-```
-
-**On snapshot:**
-- For each cell where `owner !== myId`:
-  - If new cell (not in `cellVisuals`): snap to position immediately
-  - If existing: update target position `tx, ty, tr`
-- Remove cells not seen for 500ms
-
-**In render loop:**
-```javascript
-vis.x += (vis.tx - vis.x) * CELL_SMOOTH;
-vis.y += (vis.ty - vis.y) * CELL_SMOOTH;
-vis.radius += (vis.tr - vis.radius) * CELL_SMOOTH;
-```
-
-### Own Cells: Prediction with Inter-Tick Lerp
-
-```javascript
-// In render:
-const t = clamp((now - tickTime) / TICK_MS, 0, 1);
-const dx = lerp(c.prevX ?? c.x, c.x, t);
-const dy = lerp(c.prevY ?? c.y, c.y, t);
-```
-
-`prevX/prevY` are saved at the start of each client tick, BEFORE applying movement. This provides smooth sub-tick interpolation between prediction steps.
-
-### Interpolation Buffer (for timing)
-
-```javascript
-const interpBuffer = [];  // capped at 30 entries
-```
-
-**Clock sync:**
-```javascript
-const measuredOffset = now - smoothRtt / 2 - snap.tick * TICK_MS;
-clockOffset = clockOffset === null ? measuredOffset : clockOffset * 0.98 + measuredOffset * 0.02;
-const serverTime = clockOffset + snap.tick * TICK_MS;
-interpBuffer.push({time: serverTime, ...snap});
-```
-
-**Adaptive interpolation delay:**
-```javascript
-smoothInterval = smoothInterval * 0.9 + interval * 0.1;
-smoothJitter = smoothJitter * 0.9 + jitter * 0.1;
-interpDelay = clamp(smoothInterval + 2 * smoothJitter, INTERP_DELAY_MIN, INTERP_DELAY_MAX);
-```
-
-**getInterpState(now):** finds two snapshots bracketing `renderTime = now - interpDelay`, computes lerp `t`. Falls back to extrapolation (capped at `EXTRAP_MAX_MS = 150`) if no future snapshot available.
-
-### RTT Measurement
-
-```javascript
-const sendTime = inputSendTimes.get(snap.self_state.lastInputSeq);
-if (sendTime) smoothRtt = smoothRtt * 0.9 + (now - sendTime) * 0.1;
-```
-
-### Rendering Order (back to front)
-
-1. Background fill: `#f2fbf2`
-2. Grid lines (screen space, not transformed)
-3. Map border (own transform)
-4. Pellets (screen space, manually transformed for performance)
-5. **World transform applied** (`ctx.save/translate/scale/translate`)
-6. Ejected mass (from latest snapshot, `globalAlpha = 0.8`)
-7. Viruses (spiky circles, `globalAlpha = 0.6`)
-8. Other players' cells (sorted by radius ascending, smoothed positions)
-9. Other players' names (separate pass, only if `screenRadius > 20`)
-10. Own cells (predicted, lerped, sorted by radius ascending)
-11. Own names (separate pass)
-12. **`ctx.restore()`**
-13. Kill feed (top-left)
-14. Leaderboard (top-right)
-15. Minimap (bottom-right)
-16. Score (bottom-center)
-17. HUD/stats (bottom-left)
-18. Touch buttons (if touch device)
-
-### Cell Rendering
-
-```javascript
-function drawCell(x, y, radius, colorIdx, name, showName) {
-  const color = CELL_COLORS[colorIdx % CELL_COLORS.length];
-  ctx.beginPath();
-  ctx.arc(x, y, radius, 0, Math.PI * 2);
-  ctx.fillStyle = color;
-  ctx.fill();
-  // Outline: darkened color (RGB * 0.7)
-  ctx.strokeStyle = darkenColor(color, 0.7);
-  ctx.lineWidth = Math.max(3, radius * 0.06);
-  ctx.stroke();
-  // Name text (only if screen radius > 20px)
-  if (showName && name) {
-    const fontSize = Math.max(12, radius * 0.4);
-    ctx.font = `bold ${fontSize}px sans-serif`;
-    ctx.textAlign = "center"; ctx.textBaseline = "middle";
-    ctx.lineWidth = 3; ctx.strokeStyle = "#000";
-    ctx.strokeText(name, x, y);
-    ctx.fillStyle = "#fff";
-    ctx.fillText(name, x, y);
-  }
-}
-```
-
-### Virus Rendering
-
-```javascript
-function drawVirus(x, y) {
-  const SPIKES = 20;
-  const baseR = massToRadius(100); // ~50 game units
-  ctx.globalAlpha = 0.6;
-  ctx.fillStyle = "#33ff33";
-  ctx.strokeStyle = "#20cc20";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  for (let i = 0; i <= SPIKES * 2; i++) {
-    const angle = (i / (SPIKES * 2)) * Math.PI * 2;
-    const r = (i % 2 === 0) ? baseR * 1.15 : baseR * 0.85;
-    const px = x + Math.cos(angle) * r;
-    const py = y + Math.sin(angle) * r;
-    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-  }
-  ctx.closePath(); ctx.fill(); ctx.stroke();
-  ctx.globalAlpha = 1.0;
-}
-```
-
-### Pellet Rendering
-
-Rendered in screen space (manually transformed, not using canvas transform):
-```javascript
-function drawPellets() {
-  for (const [, p] of pellets) {
-    const sx = (p.x - camX) * zoom + canvas.width / 2;
-    const sy = (p.y - camY) * zoom + canvas.height / 2;
-    const sr = 5 * zoom;
-    if (sr < 0.5) continue; // too small
-    if (sx + sr < 0 || sx - sr > canvas.width || sy + sr < 0 || sy - sr > canvas.height) continue; // off screen
-    ctx.beginPath();
-    ctx.arc(sx, sy, Math.max(sr, 1), 0, Math.PI * 2);
-    ctx.fillStyle = PELLET_COLORS[p.color % PELLET_COLORS.length];
-    ctx.fill();
-  }
-}
-```
-
-### Grid Rendering
-
-Screen-space grid with `GRID_SPACING = 40` game units:
-- Color: `#c8c8c8`, lineWidth 1
-- Compute visible range in game coords from camera + zoom
-- Use integer pixel coordinates (`| 0` trick) for sharp lines
-
-### Map Border
-
-Own transform, `strokeStyle = "#333333"`, `lineWidth = 8`, `strokeRect(0, 0, MAP_W, MAP_H)`.
-
-### Leaderboard
-
-- Top-right corner, 200px wide
-- Background: `rgba(0,0,0,0.4)`, rounded corners (4px)
-- Title: "Leaderboard" in bold 14px white, centered
-- Entries: 13px, left-aligned, rank number prefix
-- If player not in top 10: compute rank from mass comparison, replace 10th entry
-- Own entry highlighted with `rgba(255,255,255,0.2)` row + yellow text
-
-### Minimap
-
-- Bottom-right, 150x150px
-- Background: `rgba(0,0,0,0.3)`
-- Own position: colored dot, size `clamp(totalMass / 100, 3, 10)`
-- No other players shown
-
-### Score Display
-
-Bottom-center: "Score: {lastMass}" in bold 20px white with black stroke outline.
-
-### HUD / Server Stats
-
-Bottom-left, 160x88px:
-- RTT, Loss%, Interp delay
-- Server tick budget (color-coded: green < 50%, yellow < 80%, red >= 80%)
+Bottom-left corner, 160x88px semi-transparent box showing:
+- RTT in ms
+- Packet loss %
+- Interpolation delay in ms
+- Server tick duration in microseconds + budget % (color-coded: green < 50%, yellow < 80%, red > 80%)
 - Player count + memory usage
 
-### Touch Input
+#### Touch Buttons
 
-Detected via `'ontouchstart' in window`.
+Only shown on touch devices (`'ontouchstart' in window`). Two 40px-radius semi-transparent circles:
+- Split button: bottom-left
+- Eject button: bottom-right (green when held)
 
-**Touch buttons:**
-- Split button: bottom-left corner, radius 40px, labeled "Split"
-- Eject button: bottom-right corner, radius 40px, labeled "Eject"
-- Hit test with +10px tolerance
+### Death/Respawn Flow
 
-**Touch movement:**
-- `touchmove`: first non-button touch sets direction (same as mouse, but with 30px deadzone)
-- `touchstart` on split button: `actionFlags |= 1`
-- `touchstart` on eject button: `ejectHeld = true`
-- `touchend`: release eject if eject button no longer held
+1. When server sends `cellCount === 0` in self-state, client sets `alive = false`, records `deathTime`.
+2. Camera follows killer's view (server sends killer's camera position in snapshot).
+3. After `SPECTATE_DURATION` (3000ms), death screen shows with score and peak mass.
+4. "Play Again" button:
+   - Clears all state (alive, peakMass, lastMass, myCells, inputBuffer, interpBuffer, clockOffset, sessionToken).
+   - Closes existing transport connection.
+   - The reconnect loop in `main()` starts a fresh connection.
 
-All touch events: `e.preventDefault()` with `{ passive: false }`.
+### Connection and Reconnection
 
-### Lobby Screen
+`main(roomName)` retries up to `MAX_RETRIES` (10) with exponential backoff (1s, 2s, ..., max 5s).
 
-- Title: "Agar.io" (h1)
-- Subtitle: "Move with mouse | Space to split | W to eject mass"
-- Name input (placeholder "Your name", autofocus)
-- Room input (placeholder "Room (default)", value "default")
-- Play button
-- Hint text with keyboard shortcuts
-- Enter key in either input triggers Play
+`connect(roomName)`:
+1. Create `WebTransport` with `serverCertificateHashes`.
+2. Wait for `transport.ready`.
+3. Start datagram reader task.
+4. Start 20Hz input sender.
+5. Open bidirectional stream.
+6. Send `!reconnect:{token}\n` if session token exists, otherwise `!room:{room}:{name}\n`.
+7. Read stream messages in a loop, parsing commands.
 
-### Death Screen
+### Stream Message Parsing
 
-- Overlay: `rgba(0,0,0,0.6)`
-- "Game Over" (h2, 40px)
-- "Score: {lastMass}" (p, 24px)
-- "Peak: {peakMass}" (p.sub, 18px gray)
-- "Play Again" button
+| Message | Action |
+|---------|--------|
+| `!id:{id}:{token}` | Set `myId` and `sessionToken` |
+| `!pellets:{data}` | Bulk load all pellets (semicolon-separated `id:x:y:color`) |
+| `!pellet:spawn:{id}:{x}:{y}:{color}` | Add single pellet |
+| `!pellet:eat:{id}` | Remove pellet |
+| `!name:{id}:{name}` | Cache player name |
+| `!event:eat:{eater}:{victim}` | Add to kill feed |
+| `!event:leave:{name}` | Add "{name} left" to kill feed |
+| `!error:*` | Clear session token |
 
-**`showDeath()` function:**
-```javascript
-function showDeath() {
-  document.getElementById("deathScore").textContent = `Score: ${lastMass}`;
-  document.getElementById("deathPeak").textContent = `Peak: ${Math.round(peakMass)}`;
-  document.getElementById("death").style.display = "flex";
-}
+---
+
+## Network Protocol
+
+### Input Datagram (Client -> Server, unreliable, 20 Hz)
+
+```
+Offset  Size  Type   Field
+0       4     u32    inputSeq (monotonically increasing)
+4       1     u8     count (number of input entries, 1..INPUT_REDUNDANCY)
+5       4     u32    lastSnapTick (last received snapshot tick)
+9+i*3   1     i8     dirX (normalized * 127, clamped to -127..127)
+10+i*3  1     i8     dirY (normalized * 127, clamped to -127..127)
+11+i*3  1     u8     actions (bit 0: split, bit 1: eject)
 ```
 
-### Status Bar Functions
+Total size: `9 + count * 3` bytes. All multi-byte values are little-endian.
 
-```javascript
-const statusEl = document.getElementById("status");
-function showStatus(msg, isError) {
-  statusEl.textContent = msg;
-  statusEl.className = isError ? "error" : "";
-  statusEl.style.display = "block";
-}
-function hideStatus() { statusEl.style.display = "none"; }
+The redundancy buffer sends the last `count` inputs (most recent last). The server uses only the last entry. This provides resilience against packet loss without requiring retransmission.
+
+### Snapshot Datagram (Server -> Client, unreliable, per tick)
+
+Uses an entity-type-length-value format. All values are little-endian.
+
+#### Header (16 bytes)
+
+```
+Offset  Size  Type   Field
+0       4     u32    tick
+4       4     f32    camX (camera position X)
+8       4     f32    camY (camera position Y)
+12      4     f32    zoom (camera zoom level)
 ```
 
-The status bar is hidden on the first successful snapshot receipt (`hideStatus()` called in `onSnapshot()`).
+#### Entity Blocks
 
-### Name Cache
+After the header, a sequence of entity blocks until `ENTITY_END`:
 
-```javascript
-const nameCache = new Map(); // player_id -> name
 ```
-- Populated from `!name:` messages on reliable stream
-- Used for leaderboard display and cell name rendering
+Offset  Size  Type   Field
+0       1     u8     entityType (0 = end)
+1       2     u16    count (number of entities)
+3       1     u8     perEntity (bytes per entity)
+4+      ...   ...    count * perEntity bytes of entity data
+```
 
-### Client `connect()` Function -- Reliable Stream Message Parsing
+#### ENTITY_PLAYER_CELL (type 1, 19 bytes each)
 
-The `connect()` function establishes the WebTransport connection and reads the reliable bidirectional stream. This is the complete stream message parser:
+```
+Offset  Size  Type   Field
+0       2     u16    owner (player ID, truncated from u64)
+2       2     u16    cellId (unique cell identifier)
+4       4     f32    x
+8       4     f32    y
+12      4     f32    radius
+16      1     u8     color (index into CELL_COLORS)
+```
+
+#### ENTITY_EJECTED (type 4, 13 bytes each)
+
+```
+Offset  Size  Type   Field
+0       4     f32    x
+4       4     f32    y
+8       4     f32    radius (computed from mass)
+12      1     u8     color
+```
+
+#### ENTITY_VIRUS (type 5, 8 bytes each)
+
+```
+Offset  Size  Type   Field
+0       4     f32    x
+4       4     f32    y
+```
+
+#### ENTITY_LEADERBOARD (type 6, 6 bytes each) -- only included when recomputed (every 5 ticks)
+
+```
+Offset  Size  Type   Field
+0       2     u16    playerId
+2       4     f32    totalMass
+```
+
+#### ENTITY_SELF_STATE (type 7, 8 bytes, always 1 entry)
+
+```
+Offset  Size  Type   Field
+0       2     u16    playerId
+2       4     u32    lastInputSeq (last confirmed input sequence)
+6       2     u16    cellCount (0 = dead)
+```
+
+#### ENTITY_SERVER_STATS (type 8, 12 bytes, 1 entry, every 10 ticks)
+
+```
+Offset  Size  Type   Field
+0       4     u32    tickUs (smoothed tick duration in microseconds)
+4       2     u16    playerCount
+6       2     u16    budgetBps (basis points: tickUs * 10000 / 50000)
+8       4     u32    memKb (process RSS in KB, Linux only)
+```
+
+#### ENTITY_END (type 0)
+
+Single byte `0x00`. Terminates the snapshot.
+
+### Reliable Stream Messages (bidirectional)
+
+All messages are newline-terminated UTF-8 strings.
+
+#### Server -> Client
+
+| Message | Description |
+|---------|-------------|
+| `!id:{id}:{token}\n` | Assign player ID and session token |
+| `!pellets:{id}:{x}:{y}:{color};...\n` | Bulk pellet load (integer coords) |
+| `!pellet:spawn:{id}:{x}:{y}:{color}\n` | New pellet spawned |
+| `!pellet:eat:{id}\n` | Pellet eaten |
+| `!name:{id}:{name}\n` | Player name announcement |
+| `!event:eat:{eater_name}:{victim_name}\n` | Kill event |
+| `!event:leave:{name}\n` | Player left |
+| `!error:room_full\n` | Room limit reached |
+| `!error:server_full\n` | Server room limit reached |
+| `!error:invalid_token\n` | Reconnection token invalid |
+
+#### Client -> Server
+
+| Message | Description |
+|---------|-------------|
+| `!room:{name}:{player_name}\n` | Join room (first message) |
+| `!reconnect:{token}\n` | Reconnect with session token (first message) |
+| `{text}\n` | Chat message (forwarded as `{name}: {text}`) |
+
+---
+
+## Connection Setup Flow
+
+```
+Browser                                     Server
+  |                                           |
+  |-- HTTPS GET / --------------------------> | axum serves index.html
+  |   (TLS, port 8080)                        | with __CERT_HASH__ replaced by
+  |<- 200 OK (HTML + inline JS) ------------- |   SHA-256 of QUIC cert DER
+  |                                           |   and __WT_PORT__ replaced by
+  |                                           |   the WebTransport port
+  |                                           |
+  |-- WebTransport CONNECT ------------------> | wtransport QUIC endpoint
+  |   https://{host}:{WT_PORT}/               |   (same cert as HTTPS)
+  |   serverCertificateHashes: [sha256]       |
+  |<- transport.ready ----------------------- |
+  |                                           |
+  |-- bidi stream open ----------------------> |
+  |-- "!room:default:MyName\n" --------------> | get_or_create_room()
+  |                                           | insert Player into World
+  |<- "!id:2:abc123...\n" ------------------- | assign u64 ID + session token
+  |<- "!pellets:0:123:456:3;1:..." ---------- | bulk pellet data
+  |<- "!name:0:OtherPlayer\n" --------------- | existing player names
+  |<- "!name:2:MyName\n" (broadcast) -------- | own name to others
+  |                                           |
+  |== datagrams begin flowing =============== |
+```
+
+---
+
+## Self-Signed Certificate System
+
+### Generation
+
+At startup, the server generates a self-signed ECDSA certificate:
+
+```rust
+let identity = Identity::self_signed([&host, "localhost", "127.0.0.1", "::1"])?;
+```
+
+The SAN entries include the configured `WT_HOST` plus localhost defaults.
+
+### Hash Computation
+
+```rust
+let der_bytes = identity.certificate_chain().as_slice()[0].der();
+let cert_hash = hex::encode(Sha256::digest(der_bytes));
+```
+
+This is the SHA-256 hash of the raw DER-encoded certificate bytes (NOT the PEM).
+
+### Hash Injection
+
+The HTML is embedded at compile time and the hash is injected at runtime:
+
+```rust
+let html = include_str!("../index.html")
+    .replace("__CERT_HASH__", &cert_hash)
+    .replace("__WT_PORT__", &wt_port.to_string());
+```
+
+### PEM Files for HTTPS
+
+The same identity is used for both WebTransport and HTTPS. For axum-server, PEM files are written to temp directory:
+
+```rust
+let cert_file = std::env::temp_dir().join("wt-cert.pem");
+let key_file = std::env::temp_dir().join("wt-key.pem");
+```
+
+A custom `base64_encode()` function handles PEM encoding (no base64 crate). PEM lines are wrapped at 76 characters.
+
+### Client-Side Pinning
+
+The client converts the hex hash to bytes and passes it to the WebTransport constructor:
 
 ```javascript
-async function connect(roomName) {
-  if (typeof WebTransport === "undefined") {
-    showStatus("WebTransport not supported in this browser", true);
-    throw new Error("WebTransport not supported");
-  }
-  showStatus("Connecting...");
-  const wtHost = location.hostname;
-  const wtUrl = `https://${wtHost}:${WT_PORT}/`;
-  const hashBytes = hexToBytes(certHashHex);
-  const wtOpts = {
+const hashBytes = hexToBytes(certHashHex);
+const wtOpts = {
     serverCertificateHashes: [{algorithm: "sha-256", value: hashBytes.buffer}]
-  };
-  const transport = new WebTransport(wtUrl, wtOpts);
-  transport.closed.then(info => {
-    console.log("Transport closed:", JSON.stringify(info));
-  }).catch(err => {
-    console.error("Transport closed with error:", err);
-  });
-  await transport.ready;
-  activeTransport = transport;
-  showStatus("Connected");
-
-  readDatagrams(transport);
-  dgWriter = transport.datagrams.writable.getWriter();
-  startClientTick();
-
-  const stream = await transport.createBidirectionalStream();
-  const writer = stream.writable.getWriter();
-  const reader = stream.readable.getReader();
-  streamWriter = writer;
-
-  if (sessionToken) {
-    await writer.write(new TextEncoder().encode("!reconnect:" + sessionToken + "\n"));
-  } else {
-    await writer.write(new TextEncoder().encode("!room:" + roomName + ":" + myName + "\n"));
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (true) {
-    const {value, done} = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, {stream: true});
-    const lines = buffer.split("\n"); buffer = lines.pop();
-    for (const line of lines) {
-      if (line.startsWith("!id:")) {
-        const parts = line.slice(4).split(":");
-        myId = parseInt(parts[0], 10);
-        sessionToken = parts[1] || null;
-        nameCache.set(myId, myName);
-      } else if (line.startsWith("!pellets:")) {
-        const data = line.slice(9);
-        const entries = data.split(";").filter(s => s.length > 0);
-        for (const e of entries) {
-          const [id, x, y, color] = e.split(":");
-          pellets.set(parseInt(id), {x: parseFloat(x), y: parseFloat(y), color: parseInt(color)});
-        }
-      } else if (line.startsWith("!pellet:spawn:")) {
-        const parts = line.slice(14).split(":");
-        pellets.set(parseInt(parts[0]), {x: parseFloat(parts[1]), y: parseFloat(parts[2]), color: parseInt(parts[3])});
-      } else if (line.startsWith("!pellet:eat:")) {
-        pellets.delete(parseInt(line.slice(12)));
-      } else if (line.startsWith("!name:")) {
-        const parts = line.slice(6).split(":");
-        nameCache.set(parseInt(parts[0]), parts.slice(1).join(":"));
-      } else if (line.startsWith("!event:eat:")) {
-        const parts = line.slice(11).split(":");
-        const eater = parts[0], victim = parts[1];
-        const isMe = eater === myName || victim === myName;
-        killFeed.push({text: `${eater} ate ${victim}`, color: isMe ? "#ffff44" : "#fff", time: performance.now()});
-        while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
-      } else if (line.startsWith("!event:leave:")) {
-        const name = line.slice(13);
-        killFeed.push({text: `${name} left`, color: "#888", time: performance.now()});
-        while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
-      } else if (line.startsWith("!error:")) {
-        sessionToken = null;  // clear token on server error
-      }
-    }
-  }
-}
+};
+const transport = new WebTransport(wtUrl, wtOpts);
 ```
-
-**Datagram reader function:**
-```javascript
-async function readDatagrams(transport) {
-  const reader = transport.datagrams.readable.getReader();
-  try {
-    while (true) {
-      const {value, done} = await reader.read();
-      if (done) break;
-      onSnapshot(value);
-    }
-  } catch (e) { /* closed */ }
-}
-```
-
-### Testing Phase 8
-1. **Camera:** Move around. The camera should follow your cell's center of mass smoothly (0.1 blend factor per frame, not instant). Eat pellets to grow -- as your mass increases, the camera should zoom out gradually (0.05 blend factor). The zoom formula is `(64/mass).min(1.0).powf(0.4)`, clamped 0.05 to 1.0.
-2. **Grid:** A light gray grid (`#c8c8c8`) with 40-pixel spacing should be visible behind everything. The grid lines should be pixel-sharp (integer coordinates).
-3. **Map border:** A dark gray (`#333333`) rectangle with lineWidth 8 should mark the 5000x5000 map boundary. It should be visible as you approach the edge.
-4. **Pellets:** Small colored dots should render across the map. When zoomed out far, tiny pellets (screen radius < 0.5px) should not render (optimization). Pellets off-screen should not render.
-5. **Other players:** Other players' cells should move smoothly with exponential smoothing (CELL_SMOOTH = 0.25). No teleporting or jitter. Names should appear on cells when screen radius exceeds 20px.
-6. **Own cells:** Your own cells should feel instantly responsive (client-side prediction). Between server ticks, movement should be interpolated (sub-tick lerp) for smooth 60fps rendering.
-7. **Viruses:** Green spiky shapes with 20 alternating spikes (inner radius = baseR * 0.85, outer = baseR * 1.15) at 60% opacity.
-8. **Leaderboard:** Top-right corner, 200px wide, dark semi-transparent background with rounded corners. Shows top 10 players by mass with rank numbers. If you are not in top 10, your entry replaces the 10th slot with your computed rank, highlighted in yellow.
-9. **Minimap:** Bottom-right, 150x150px dark box. Shows map boundary in white and your position as a colored dot. Dot size scales with mass: `clamp(totalMass/100, 3, 10)`.
-10. **Score:** Bottom-center, "Score: N" in bold 20px white with black stroke outline.
-11. **HUD:** Bottom-left, 160x88px panel showing RTT (ms), Loss (%), Interpolation delay (ms), server tick budget (color-coded: green < 50%, yellow < 80%, red > 80%), player count, and memory usage.
-12. **Touch:** On a touch device (iOS/Android), two semi-transparent circular buttons should appear: "Split" at bottom-left and "Eject" at bottom-right, each 40px radius. Touch-drag anywhere else for movement direction (30px deadzone).
-13. **Kill feed:** Top-left corner. Kill events show as rounded-rectangle entries that fade out over the last 1 second of their 4-second duration. Yellow text if the local player is involved, white otherwise. Leave events shown in gray.
 
 ---
 
-## Phase 9: Security, Rate Limiting, Reconnection
+## Concurrency Model
 
-### Goal
-Implement all security measures, rate limiting, input sanitization, and reconnection logic.
+### Per-Client Tasks (4 concurrent tasks)
 
-### Rate Limiting
-
-**Datagram rate:**
-```rust
-// Per-client, in dgram_reader:
-if current_tick.saturating_sub(client.rate_window_tick) >= 20 {
-    client.dgram_count = 0;
-    client.rate_window_tick = current_tick;
-}
-client.dgram_count += 1;
-if client.dgram_count > MAX_DGRAMS_PER_SEC { continue; } // drop excess
+```
+Per connected client:
+  +-- dgram_reader    -- receive input datagrams, update World state
+  +-- dgram_writer    -- watch rx.changed() -> send latest snapshot datagram
+  +-- event_forwarder -- broadcast rx -> write to bidi stream (spawned task)
+  +-- main task       -- bidi stream read loop (chat + room join + disconnect cleanup)
 ```
 
-**Stream message rate:**
-```rust
-let current_tick = room.tick_count.load(Ordering::Relaxed);
-if current_tick.saturating_sub(last_chat_tick) < STREAM_MSG_RATE_TICKS { continue; }
-last_chat_tick = current_tick;
+### Shared State
+
+```
+Rooms: Arc<RwLock<HashMap<String, Arc<Room>>>>
+  +-- Room:
+       world:      Mutex<World>        <- always locked BEFORE clients
+       clients:    Mutex<HashMap>      <- always locked AFTER world
+       event_tx:   broadcast::Sender   (capacity 256)
+       tick_count: AtomicU32
+       last_tick_us: AtomicU32
+
+Sessions: Arc<RwLock<HashMap<String, Session>>>
+  (keyed by token string, shared across all rooms)
 ```
 
-### Input Sanitization
-
-- **Room name:** Filter to alphanumeric + `-` + `_`, cap at `MAX_ROOM_NAME_LEN` (32). Default to "default" if empty.
-- **Player name:** Strip `:`, `;`, `\n`, `\r`. Cap at `MAX_PLAYER_NAME_LEN` (20). Default to `"Player {id}"` if empty.
-- **Chat messages:** Cap at `MAX_CHAT_MSG_LEN` (200) chars. Skip empty or `!`-prefixed messages.
-- **Stream buffer:** Cap leftover at `MAX_STREAM_BUFFER` (65536). Clear if exceeded.
-- **Input redundancy:** Cap at `MAX_INPUT_REDUNDANCY` (10).
-- **Room count:** Reject new rooms if `>= MAX_ROOMS` (100). Reply with `!error:server_full\n`.
-
-### Client Timeout
-
-- `CLIENT_TIMEOUT_TICKS = 200` (10 seconds of no datagrams)
-- Triggers disconnect + grace period start
-- `RECONNECT_GRACE_TICKS = 600` (30 seconds)
-- After grace period: player removed from world, session removed
-
-### Session Token Reconnection
-
-**On connect:**
-```
-!room:default:PlayerName\n   -> new session
-!reconnect:token123\n        -> resume session
-```
-
-**Token generation:**
-```rust
-let token = hex::encode(&Sha256::digest(
-    format!("{id}:{nanos}").as_bytes()
-)[..16]);  // 32 hex chars
-```
-
-**Reconnection behavior:**
-1. Look up token in sessions map
-2. Clear `disconnected_tick` (cancel grace period)
-3. Create new `ClientHandle` with fresh watch channel
-4. Merge surviving cells into single cell at center of mass (total mass preserved)
-5. If player was removed, create fresh player with `START_MASS`
-6. Reply with `!id:{old_id}:{token}\n`
-7. Send fresh pellet bulk data + name announcements
-
-**Client reconnection:**
-- Stores `sessionToken` from `!id:` reply
-- On reconnection: sends `!reconnect:{token}\n`
-- On "Play Again" after death: clears `sessionToken`, starts fresh
-
-### Process Memory Reporting
-
-```rust
-fn process_rss_kb() -> u32 {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string("/proc/self/statm").ok()
-            .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
-            .map(|pages| (pages * 4096 / 1024) as u32)
-            .unwrap_or(0)
-    }
-    #[cfg(not(target_os = "linux"))]
-    { 0 }
-}
-```
-
-### Testing Phase 9
-1. **Rate limiting:** Open the browser console and send datagrams faster than 60/sec (modify the tick interval temporarily). The server should silently drop excess datagrams beyond 60 per second. No CPU spike.
-2. **Name sanitization:** Enter a name with colons, semicolons, and newlines. They should be stripped. Enter a 50-character name -- it should be truncated to 20 characters.
-3. **Room name sanitization:** Enter a room name with special characters. Only alphanumeric, `-`, and `_` should survive. Max 32 characters.
-4. **Reconnection within grace period:** Join the game, eat some pellets to grow, split into multiple cells. Close the browser tab. Reopen within 30 seconds with the same session. Your cells should be preserved, merged into a single cell at the center of mass with total mass intact.
-5. **Reconnection after grace period:** Join the game, grow, close the tab. Wait 35 seconds. Reopen -- you should get a fresh player at starting mass (old player was removed).
-6. **Server stats HUD:** The bottom-left panel should show real-time server tick duration in microseconds, tick budget percentage (color-coded), player count, and memory usage (Linux only, 0 on macOS).
-7. **Stream buffer cap:** If the client sends a huge message (> 64KB), the server should clear the buffer and continue rather than crashing.
+**Locking order: ALWAYS world then clients, never reversed.** The tick loop acquires world lock first, then clients lock for snapshot delivery. Violating this order causes deadlock.
 
 ---
 
-## Phase 10: Deployment (Docker, GCP, Deploy Script)
-
-### Goal
-Set up the complete deployment pipeline: Dockerfile, deploy script, GCP infrastructure.
+## Deployment
 
 ### Dockerfile
+
+Multi-stage build with dependency caching:
 
 ```dockerfile
 FROM rust:1.94-slim AS builder
@@ -2488,7 +1346,7 @@ WORKDIR /app
 # Layer 1: cache dependency compilation
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo "fn main(){}" > src/main.rs && cargo build --release && rm -rf src
-# Layer 2: build actual source (~2s with cached deps)
+# Layer 2: build actual source
 COPY src ./src
 COPY index.html ./
 RUN touch src/main.rs && cargo build --release
@@ -2503,9 +1361,11 @@ EXPOSE 443/udp
 CMD ["webtransport-chat"]
 ```
 
-**Key detail:** The two-layer build caches dependency compilation. Only source changes trigger a rebuild (~2s).
+Key detail: `touch src/main.rs` is required because Docker layer caching preserves timestamps, so cargo won't detect the source changed.
 
 ### deploy.sh
+
+Production deploy script (the ONLY way to deploy):
 
 ```bash
 #!/bin/bash
@@ -2515,177 +1375,208 @@ PROJECT="webtransport-arena"
 ZONE="us-central1-a"
 VM="webtransport-arena"
 REMOTE_BIN="/home/ubuntu/WebTransportArena/target/release/webtransport-chat"
-
-# Step 1: Docker build (cross-compile for linux/amd64)
-docker build --platform linux/amd64 -t webtransport-arena-amd64 .
-
-# Step 2: Extract binary from Docker image
-docker rm -f tmp 2>/dev/null || true
-docker create --platform linux/amd64 --name tmp webtransport-arena-amd64 >/dev/null
-docker cp tmp:/usr/local/bin/webtransport-chat ./webtransport-chat
-docker rm tmp >/dev/null
-file ./webtransport-chat | grep -q x86-64 || { echo "ERROR: wrong arch"; exit 1; }
-
-# Step 3: Upload binary to VM
-gcloud compute scp ./webtransport-chat ${VM}:/tmp/webtransport-chat \
-  --zone=${ZONE} --project=${PROJECT}
-
-# Step 4: Kill old process, swap binary, restart
-gcloud compute ssh ${VM} --zone=${ZONE} --project=${PROJECT} --command="
-  if [ -f /tmp/wt-server.pid ]; then
-    sudo kill \$(cat /tmp/wt-server.pid) 2>/dev/null
-    sleep 2
-  fi
-  sudo rm -f ${REMOTE_BIN} /tmp/wt-cert.pem /tmp/wt-key.pem
-  sudo cp /tmp/webtransport-chat ${REMOTE_BIN}
-  sudo chmod +x ${REMOTE_BIN}
-  cd /home/ubuntu/WebTransportArena
-  sudo WT_PORT=443 nohup ./target/release/webtransport-chat > /tmp/wt-server.log 2>&1 &
-  echo \$! > /tmp/wt-server.pid
-  sleep 3
-  cat /tmp/wt-server.log
-"
-
-rm -f ./webtransport-chat
 ```
 
-### GCP Infrastructure
+Steps:
+1. **Docker build**: `docker build --platform linux/amd64` -- cross-compile for x86_64 VM.
+2. **Extract binary**: `docker create`, `docker cp`, `docker rm`. Verify with `file` that it's x86-64.
+3. **Upload**: `gcloud compute scp` to `/tmp/webtransport-chat` on the VM.
+4. **Swap + restart**: SSH in, kill old process (via PID file `/tmp/wt-server.pid`), remove old PEM files, copy binary, start with `WT_PORT=443 nohup`.
 
-**VM:** `webtransport-arena`, `e2-micro`, `us-central1-a`, project `webtransport-arena`
-**External IP:** `34.10.23.32`
+Takes ~45s with warm Docker cache. **Never** build on the VM (e2-micro takes 40+ minutes).
 
-**Firewall rules:**
-- TCP 8080 (HTTPS game page)
-- UDP 443 (QUIC/WebTransport -- uses 443 so mobile carriers don't block)
+### Google Cloud Setup
 
-**Server binary location:** `/home/ubuntu/WebTransportArena/target/release/webtransport-chat`
-**PID file:** `/tmp/wt-server.pid`
-**Log file:** `/tmp/wt-server.log`
+- **VM**: `webtransport-arena` in `us-central1-a`, project `webtransport-arena`.
+- **External IP**: `34.10.23.32`
+- **Binary path on VM**: `/home/ubuntu/WebTransportArena/target/release/webtransport-chat`
+- **PID file**: `/tmp/wt-server.pid`
+- **Log file**: `/tmp/wt-server.log`
 
-**Production environment:** `WT_PORT=443` (UDP), `HTTP_PORT=8080` (default)
+### Firewall Rules
 
-**Important:**
-- NEVER `cargo build` on the VM (e2-micro takes 40+ minutes)
-- ALWAYS use `deploy.sh` (Docker cross-compile, ~45s with warm cache)
-- Old PEM cert files must be removed before restart (deploy.sh handles this)
-- Do NOT use `pkill -f webtransport` over SSH -- the pattern matches the SSH command itself
+- TCP 8080: HTTPS game page
+- UDP 443: QUIC/WebTransport (port 443 so mobile carriers don't block it)
 
-**Viewing logs:**
+### Docker Local Testing
+
 ```bash
-gcloud compute ssh webtransport-arena --zone=us-central1-a --command="tail -f /tmp/wt-server.log"
+docker build -t webtransport-arena .
+docker run -p 8080:8080 -p 4433:4433/udp webtransport-arena
 ```
-
-### .gitignore
-
-```
-/target
-*.key
-/state
-```
-
-### Browser Support
-
-| Browser | Status |
-|---------|--------|
-| Chrome / Edge (desktop) | Supported |
-| Chrome (Android 108+) | Supported |
-| Safari 26.4+ (macOS / iOS / iPadOS) | Supported |
-| Firefox | WebTransport works but `serverCertificateHashes` unsupported (needs real certs) |
-
-### Testing Phase 10
-1. **Docker local build:** Run `docker build -t webtransport-arena .`. It should complete without errors. Verify the two-layer caching works: change `index.html`, rebuild -- only the second `cargo build --release` should run (~2s, not full dependency compilation).
-2. **Docker local run:** Run `docker run -p 8080:8080 -p 4433:4433/udp webtransport-arena`. Open `https://localhost:8080` -- the game should work identically to `cargo run`.
-3. **Deploy script:** Run `./deploy.sh` (requires Docker Desktop running and gcloud authenticated). It should: build the Docker image, extract the binary, verify it is x86-64, upload to the VM, kill the old process, start the new one, and show the first few lines of the server log.
-4. **Production:** Open `https://34.10.23.32:8080` (accept cert warning). The game should load. WebTransport should connect on port 443 (UDP). Verify by checking the browser console for `WT connecting to: https://34.10.23.32:443/`.
-5. **Verify `touch` trick:** Remove the `touch src/main.rs` line from the Dockerfile, change `index.html`, rebuild. Cargo should NOT detect the change (it sees the old timestamp from the cached layer). Restore the `touch` line.
 
 ---
 
-## Complete Tick Loop Order
+## Browser Support
 
-The `tick_room()` function processes in this exact order:
+| Browser | Status | Notes |
+|---------|--------|-------|
+| Chrome/Edge (desktop + Android) | Full support | WebTransport + `serverCertificateHashes` |
+| Safari 26.4+ (macOS/iOS/iPadOS) | Supported | Added March 2026 |
+| Firefox | Partial | WebTransport works but `serverCertificateHashes` unsupported (can't use self-signed certs) |
 
-1. **Process inputs + move cells** -- apply direction, handle launch boost, normal movement, clamp to bounds, decrement merge_timer
-2. **Split** (edge-triggered) -- halve mass, create launched cells
-3. **Eject mass** (level-triggered, cooldown gated) -- spawn ejected mass entities
-4. **Clear edge-triggered flags** -- `prev_actions &= !1u8`
-5. **Add new cells from splits** -- push to player cell vectors
-6. **Add new ejected mass** -- extend ejected vector
-7. **Push-apart** same-player cells (skip launching, skip mergeable)
-8. **Merge** same-player cells (both timers expired + overlapping)
-9. **Build spatial grid** for player cells
-10. **Player eating player** -- cross-player cell collision via spatial grid
-11. **Apply eat events** -- transfer mass, remove cells, kill feed, set killed_by
-12. **Remove dead players** (no cells left)
-13. **Pellet consumption** -- player cells eat nearby pellets
-14. **Ejected mass consumption** -- player cells eat static ejected mass
-15. **Virus interaction: feeding** -- moving ejected mass feeds viruses (7 = spawn new)
-16. **Virus interaction: popping** -- large cells touching viruses explode
-17. **Move ejected mass** -- decelerate, advance
-18. **Mass decay** -- cells > `DECAY_THRESHOLD` lose `mass * DECAY_RATE` per tick
-19. **Respawn pellets** to `PELLET_COUNT`
-20. **Respawn viruses** to `VIRUS_COUNT`
-21. **Bot lifecycle** -- spawn/remove bots to maintain `MIN_PLAYERS`
-22. **Bot AI** -- compute inputs for each bot
-23. **Build leaderboard** -- top 10 by total mass
-24. **Build per-client snapshots** -- visibility-filtered binary blobs via watch channels
+The `serverCertificateHashes` option is the limiting factor -- it allows the client to accept the self-signed certificate by pinning its SHA-256 hash. Browsers that don't support this option cannot connect when using self-signed certs.
 
 ---
 
-## Mass Decay Details
+## Phase-by-Phase Implementation Guide
+
+### Phase 1: Minimal Server Skeleton
+
+Create `Cargo.toml` with all dependencies. Create `src/main.rs` with:
+- `rustls::crypto::ring::default_provider().install_default()` as first line.
+- Self-signed cert generation with `Identity::self_signed`.
+- Cert hash computation (SHA-256 of DER bytes, hex encoded).
+- Custom `base64_encode()` for PEM encoding.
+- PEM temp file writing.
+- Axum HTTPS server serving `index.html` with `__CERT_HASH__` and `__WT_PORT__` replaced.
+- WebTransport endpoint accepting connections.
+- Basic `handle_client` that accepts bi-directional stream and reads the first line.
+
+Create `index.html` with:
+- Lobby UI (name input, room input, Play button).
+- `WebTransport` connection with `serverCertificateHashes`.
+- Basic canvas setup.
+
+Create `Dockerfile` with dependency caching layer.
+
+**Test**: `cargo run`, open `https://localhost:8080`, verify lobby loads and WebTransport connects.
+
+### Phase 2: Room System and Player State
+
+Add all data structures: `Cell`, `Player`, `Pellet`, `EjectedMass`, `Virus`, `World`, `Room`, `Rooms`, `Session`, `ClientHandle`.
+Add all constants.
+Add `rand_f32()` PRNG.
+Add `World::new()` (spawns pellets and viruses).
+Add `get_or_create_room()` with room limit.
+Add player creation on room join.
+Add session token generation.
+Add `!id:{id}:{token}` reply.
+Add initial pellet data send.
+Add name announcement system.
+
+**Test**: Connect two browser tabs, verify both get unique IDs and see each other's names.
+
+### Phase 3: Game Loop Core
+
+Add `tick_room()` with the fixed-timestep accumulator tick loop.
+Implement step 1 (movement), step 1b (push apart), step 2 (merge), step 5 (pellet eating), step 9 (decay), step 10 (pellet respawn), step 11 (virus respawn).
+Add spatial grids (`SpatialGrid`, `PelletGrid`).
+Add snapshot building (entity-type-length-value format).
+Add datagram reader and writer.
+Add the input datagram format parsing.
+
+On client: add snapshot parser, basic rendering of cells.
+
+**Test**: Move around, eat pellets, see mass grow.
+
+### Phase 4: Splitting and Ejecting
+
+Add split logic (step 1 split, edge-triggered on action bit 0).
+Add eject logic (step 1 eject, level-triggered on action bit 1, with cooldown).
+Add ejected mass movement (step 8).
+Add ejected mass consumption (step 6).
+
+On client: add keyboard handlers for Space (split) and W (eject).
+
+**Test**: Split cells, eject mass, verify merge timer and merge behavior.
+
+### Phase 5: Combat and Viruses
+
+Add player-eating-player (step 4).
+Add kill events via broadcast.
+Add virus interaction (step 7) -- feeding and popping.
+Add kill feed on client.
+Add death screen and spectating.
+
+**Test**: Two players can eat each other. Viruses pop large cells.
+
+### Phase 6: Client Prediction and Interpolation
+
+Add `moveCellsToTarget()` on client (must match server exactly).
+Add input buffer, reconciliation on snapshot.
+Add interpolation buffer with adaptive delay.
+Add exponential display smoothing for own and other cells.
+Add velocity extrapolation for own cells.
+Add clock sync.
+
+**Test**: Movement feels smooth with simulated latency.
+
+### Phase 7: Polish and AI
+
+Add bot lifecycle (step 12) and AI (step 13).
+Add leaderboard (step 14).
+Add wobble/jelly physics.
+Add minimap.
+Add touch input support.
+Add reconnection with session tokens.
+Add stale client reaping and grace period.
+Add rate limiting (datagrams and chat).
+Add occlusion culling for ejected mass.
+Add server stats in snapshots.
+
+**Test**: Room fills with bots, leaderboard works, mobile controls work.
+
+### Phase 8: Deployment
+
+Create `deploy.sh`.
+Set up GCE VM with firewall rules.
+Deploy and test on production.
+
+---
+
+## Key Implementation Details
+
+### Custom base64_encode
+
+No base64 crate is used. The server has a manual base64 encoder for PEM files:
 
 ```rust
-for player in players.values_mut() {
-    for cell in &mut player.cells {
-        if cell.mass > DECAY_THRESHOLD {   // 200.0
-            cell.mass -= cell.mass * DECAY_RATE;  // 0.0002
-        }
-    }
+fn base64_encode(data: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // Process in 3-byte chunks, output 4 chars per chunk, pad with '='
 }
 ```
 
-At mass 200: loses 0.04 mass/tick = 0.8/sec
-At mass 1000: loses 0.2 mass/tick = 4.0/sec
-At mass 5000: loses 1.0 mass/tick = 20.0/sec
+### process_rss_kb
 
----
+Server memory reporting. Only works on Linux (reads `/proc/self/statm`), returns 0 on other platforms:
 
-## Bandwidth Estimation
+```rust
+fn process_rss_kb() -> u32 {
+    #[cfg(target_os = "linux")]
+    { /* read /proc/self/statm, page count * 4096 / 1024 */ }
+    #[cfg(not(target_os = "linux"))]
+    { 0 }
+}
+```
 
-**Typical snapshot per client:** 30 visible cells, 5 ejected, 3 viruses, 10 leaderboard, 1 self-state, 1 server-stats:
+### Color Assignment
 
-| Section | Bytes |
-|---|---|
-| Header (tick + cam + zoom) | 16 |
-| Player cells: 4 + 30*19 | 574 |
-| Ejected: 4 + 5*13 | 69 |
-| Viruses: 4 + 3*8 | 28 |
-| Leaderboard: 4 + 10*6 | 64 |
-| Self-state: 4 + 8 | 12 |
-| Server stats: 4 + 12 | 16 |
-| End marker | 1 |
-| **Total** | **~780 bytes** |
+Player color is `(player_id % 12) as u8`. The 12 cell colors are shared between server (index assignment) and client (rendering).
 
-At 20Hz: ~15.6 KB/s per client. Under QUIC datagram MTU (~1200 bytes).
+### Pellet Color
 
-**Client input:** 9 + 9 = 18 bytes at 20Hz = 360 bytes/s.
+Random 0..7 index, 8 pellet-specific colors on the client.
 
-**Pellet stream:** ~12 KB burst on join, then ~1 KB/s incremental.
+### Global Atomic IDs
 
----
+- `NEXT_ID: AtomicU64` -- player IDs (used as u64 internally, truncated to u16 in snapshots).
+- `NEXT_CELL_ID: AtomicU64` -- cell IDs (wrapped to u16 with `& 0xFFFF`).
+- `NEXT_PELLET_ID: AtomicU64` -- pellet IDs (wrapped to u16 with `& 0xFFFF`).
 
-## Testing Strategy
+### Server Stats Budget Calculation
 
-No automated tests. Manual validation:
+```rust
+let budget_bps = ((tick_us as u64 * 10000) / 50000).min(65535) as u16;
+```
 
-1. **Solo play** -- join, move, eat pellets, grow, camera zoom, leaderboard
-2. **Two-player eating** -- two tabs, grow one larger, eat smaller
-3. **Splitting** -- split cells, verify merge timer (30s), verify per-cell movement
-4. **Ejecting** -- eject mass, verify mass loss, verify ejected blob behavior
-5. **Virus interaction** -- grow large + touch virus (explode), feed virus 7x (spawn new)
-6. **Mass decay** -- grow above 200, observe gradual shrinkage
-7. **Reconnection** -- disconnect + reconnect within 30s, verify cells preserved
-8. **Scale test** -- 10+ tabs, verify performance
-9. **Touch input** -- iOS Safari or Chrome Android, verify split/eject buttons + touch movement
-10. **Bot behavior** -- observe flee/chase/seek/wander patterns
-11. **Death flow** -- get eaten, spectate 3s, death screen, play again
+This gives basis points (0.01%) of the 50ms tick budget. Displayed on client as percentage (divide by 100).
+
+### Camera Position for Dead Players
+
+When a player is dead and has `killed_by` set, the snapshot camera follows the killer. If the killer is also dead/gone, falls back to map center with zoom 0.5 and viewport radius 1200.
+
+### Reconnection: Cell Merging
+
+On reconnect, all of the player's cells are merged into one cell at center of mass with total mass. This simplifies state synchronization.

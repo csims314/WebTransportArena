@@ -134,14 +134,23 @@
     // Self-state from snapshot
     let selfState = null; // {id, lastInputSeq, cellCount}
 
-    // Predicted own cells (with prev positions for inter-tick interpolation)
-    let myCells = []; // [{x, y, mass, radius, prevX, prevY}]
-    let tickTime = performance.now(); // time of last client tick (for lerp)
+    // Predicted own cells (with display smoothing and per-tick velocity)
+    let myCells = []; // [{x, y, vx, vy, mass, radius, displayX, displayY}]
+    let lastPredictTime = performance.now();
     const inputBuffer = []; // [{seq, dirX, dirY, mask}]
     const inputSendTimes = new Map();
 
     // Smoothed visual state for OTHER players' cells (exponential smoothing, no snapshot matching)
     const cellVisuals = new Map(); // cellId -> {x, y, radius, color, owner, lastSeen}
+
+    // Wobble/jelly physics — smooth sinusoidal oscillation per boundary point
+    const wobblePhases = new Map();  // cellId -> Float32Array of phase offsets
+    const WOBBLE_POINTS = 30;
+    const WOBBLE_AMP = 0.06;        // max displacement as fraction of radius
+    const WOBBLE_MIN_SCREEN_R = 12;  // fall back to arc() below this
+    // Pre-allocated scratch buffers (avoid per-frame GC)
+    const _wobblePx = new Float32Array(WOBBLE_POINTS);
+    const _wobblePy = new Float32Array(WOBBLE_POINTS);
     const SMOOTH_HALFLIFE_MS = 60; // frame-rate-independent smoothing halflife
     let lastRenderTime = performance.now();
 
@@ -187,6 +196,49 @@
       const g = parseInt(hex.slice(3,5), 16);
       const b = parseInt(hex.slice(5,7), 16);
       return `rgb(${(r*factor)|0},${(g*factor)|0},${(b*factor)|0})`;
+    }
+
+    // Wobble/jelly boundary — smooth sinusoidal oscillation (no per-frame random noise)
+    function getWobblePhases(id) {
+      let phases = wobblePhases.get(id);
+      if (!phases) {
+        // Each point gets 3 layered sine waves with random phase/freq
+        phases = new Float32Array(WOBBLE_POINTS * 3); // [phase0, freq0, amp0, ...]
+        for (let i = 0; i < WOBBLE_POINTS; i++) {
+          const base = i * 3;
+          phases[base]     = Math.random() * Math.PI * 2;         // phase
+          phases[base + 1] = 1.5 + Math.random() * 2.0;          // freq (1.5–3.5 Hz)
+          phases[base + 2] = 0.4 + Math.random() * 0.6;          // relative amplitude (0.4–1.0)
+        }
+        wobblePhases.set(id, phases);
+      }
+      return phases;
+    }
+
+    function drawWobbleCell(ctx, x, y, radius, id, time) {
+      const phases = getWobblePhases(id);
+      const amp = radius * WOBBLE_AMP;
+      const step = (Math.PI * 2) / WOBBLE_POINTS;
+      ctx.beginPath();
+      for (let i = 0; i < WOBBLE_POINTS; i++) {
+        const base = i * 3;
+        const offset = amp * phases[base + 2] * Math.sin(time * phases[base + 1] + phases[base]);
+        const a = step * i;
+        const r = radius + offset;
+        _wobblePx[i] = x + Math.cos(a) * r;
+        _wobblePy[i] = y + Math.sin(a) * r;
+      }
+      // Smooth closed curve using quadratic bezier through midpoints
+      const mx0 = (_wobblePx[WOBBLE_POINTS - 1] + _wobblePx[0]) * 0.5;
+      const my0 = (_wobblePy[WOBBLE_POINTS - 1] + _wobblePy[0]) * 0.5;
+      ctx.moveTo(mx0, my0);
+      for (let i = 0; i < WOBBLE_POINTS; i++) {
+        const next = (i + 1) % WOBBLE_POINTS;
+        const mx = (_wobblePx[i] + _wobblePx[next]) * 0.5;
+        const my = (_wobblePy[i] + _wobblePy[next]) * 0.5;
+        ctx.quadraticCurveTo(_wobblePx[i], _wobblePy[i], mx, my);
+      }
+      ctx.closePath();
     }
 
     function hexToBytes(hex) {
@@ -311,17 +363,12 @@
         inputBuffer.push({seq: inputSeq, dirX: targetDirX, dirY: targetDirY, mask: actions});
         inputSendTimes.set(inputSeq, performance.now());
 
-        // Local prediction for own cells (save prev for inter-tick lerp)
-        const prevTickTime = tickTime;
-        tickTime = performance.now();
+        // Local prediction for own cells (track velocity for inter-tick extrapolation)
+        lastPredictTime = performance.now();
         if (alive && myCells.length > 0) {
-          // Use current display position as prev (not raw x/y) for smooth lerp
-          const t0 = clamp((tickTime - prevTickTime) / TICK_MS, 0, 1);
-          for (const c of myCells) {
-            c.prevX = lerp(c.prevX ?? c.x, c.x, t0);
-            c.prevY = lerp(c.prevY ?? c.y, c.y, t0);
-          }
+          for (const c of myCells) { c._px = c.x; c._py = c.y; }
           moveCellsToTarget(myCells, targetDirX, targetDirY);
+          for (const c of myCells) { c.vx = c.x - c._px; c.vy = c.y - c._py; }
         }
 
         while (inputBuffer.length > 200) inputBuffer.shift();
@@ -420,7 +467,10 @@
       }
       // Remove cells not seen for 500ms (dead/merged/out of viewport)
       for (const [id, vis] of cellVisuals) {
-        if (now - vis.lastSeen > 500) cellVisuals.delete(id);
+        if (now - vis.lastSeen > 500) {
+          cellVisuals.delete(id);
+          wobblePhases.delete(id);
+        }
       }
 
       // Track packet loss from tick gaps
@@ -447,18 +497,17 @@
           alive = true;
           deathTime = 0;
 
-          // Save current display positions for smooth lerp continuity
-          const t0 = clamp((now - tickTime) / TICK_MS, 0, 1);
-          const oldDisplay = myCells.map(c => ({
-            x: lerp(c.prevX ?? c.x, c.x, t0),
-            y: lerp(c.prevY ?? c.y, c.y, t0),
-          }));
+          // Save display positions by cellId for smooth continuity
+          const oldDisplayMap = new Map();
+          for (const c of myCells) {
+            oldDisplayMap.set(c.cellId, { displayX: c.displayX ?? c.x, displayY: c.displayY ?? c.y });
+          }
 
           // Rebuild from server state
           myCells = serverCells.map(c => ({
-            x: c.x, y: c.y, prevX: c.x, prevY: c.y,
+            x: c.x, y: c.y,
             mass: c.radius * c.radius / (RADIUS_FACTOR * RADIUS_FACTOR),
-            radius: c.radius, color: c.color
+            radius: c.radius, color: c.color, cellId: c.cellId
           }));
 
           // Replay unconfirmed inputs
@@ -468,13 +517,11 @@
             moveCellsToTarget(myCells, inp.dirX, inp.dirY);
           }
 
-          // Restore display positions as prevX/prevY so lerp is smooth
-          // (avoids teleporting to reconciled position)
-          for (let i = 0; i < myCells.length && i < oldDisplay.length; i++) {
-            myCells[i].prevX = oldDisplay[i].x;
-            myCells[i].prevY = oldDisplay[i].y;
+          // Restore display positions (exponential smoothing in render chases new predicted pos)
+          for (const c of myCells) {
+            const old = oldDisplayMap.get(c.cellId);
+            if (old) { c.displayX = old.displayX; c.displayY = old.displayY; }
           }
-          tickTime = now; // reset lerp timer so we lerp from old display to new reconciled pos
 
           const total = myCells.reduce((s, c) => s + c.mass, 0);
           lastMass = Math.round(total);
@@ -483,6 +530,7 @@
           // Dead — server still sends snapshots (spectating killer)
           if (alive) {
             alive = false;
+            for (const c of myCells) { wobblePhases.delete(c.cellId); }
             myCells = [];
             deathTime = now;
           }
@@ -580,14 +628,18 @@
       ctx.restore();
     }
 
-    function drawCell(x, y, radius, colorIdx, name, showName) {
+    function drawCell(x, y, radius, colorIdx, name, showName, cellId, time) {
       const color = CELL_COLORS[colorIdx % CELL_COLORS.length];
-      // Fill
-      ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      const screenR = radius * zoom;
+      if (cellId != null && screenR > WOBBLE_MIN_SCREEN_R) {
+        drawWobbleCell(ctx, x, y, radius, cellId, time);
+      } else {
+        // Simple circle for small/distant cells
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+      }
       ctx.fillStyle = color;
       ctx.fill();
-      // Outline
       ctx.strokeStyle = darkenColor(color, 0.7);
       ctx.lineWidth = Math.max(3, radius * 0.06);
       ctx.stroke();
@@ -870,13 +922,15 @@
           vis.y += (vis.ty - vis.y) * cellAlpha;
           vis.radius += (vis.tr - vis.radius) * cellAlpha;
         }
+        vis.cellId = cellId;
         otherCells.push(vis);
       }
       otherCells.sort((a, b) => a.radius - b.radius);
 
       // Draw other cells (circles first, then names)
+      const wobbleTime = now * 0.001; // seconds for sine wave frequencies
       for (const c of otherCells) {
-        drawCell(c.x, c.y, c.radius, c.color, null, false);
+        drawCell(c.x, c.y, c.radius, c.color, null, false, c.cellId, wobbleTime);
       }
       for (const c of otherCells) {
         const name = nameCache.get(c.owner) || `${c.owner}`;
@@ -894,19 +948,20 @@
         }
       }
 
-      // Draw own cells (predicted, lerped between ticks for smoothness)
+      // Draw own cells (velocity-extrapolated target + exponential smoothing)
       if (alive && myCells.length > 0) {
-        const t = clamp((now - tickTime) / TICK_MS, 0, 1);
+        const ownAlpha = 1 - Math.pow(0.5, dt / 30);
+        const tickElapsed = clamp((now - lastPredictTime) / TICK_MS, 0, 2);
         const sorted = [...myCells].sort((a, b) => a.radius - b.radius);
         for (const c of sorted) {
-          const dx = lerp(c.prevX ?? c.x, c.x, t);
-          const dy = lerp(c.prevY ?? c.y, c.y, t);
-          drawCell(dx, dy, c.radius, c.color, null, false);
+          const extX = c.x + (c.vx ?? 0) * tickElapsed;
+          const extY = c.y + (c.vy ?? 0) * tickElapsed;
+          c.displayX = (c.displayX ?? extX) + (extX - (c.displayX ?? extX)) * ownAlpha;
+          c.displayY = (c.displayY ?? extY) + (extY - (c.displayY ?? extY)) * ownAlpha;
+          drawCell(c.displayX, c.displayY, c.radius, c.color, null, false, c.cellId, wobbleTime);
         }
         // Names on own cells (separate pass)
         for (const c of sorted) {
-          const dx = lerp(c.prevX ?? c.x, c.x, t);
-          const dy = lerp(c.prevY ?? c.y, c.y, t);
           const screenR = c.radius * zoom;
           if (screenR > 20) {
             const fontSize = Math.max(12, c.radius * 0.4);
@@ -915,9 +970,9 @@
             ctx.textBaseline = "middle";
             ctx.lineWidth = 3;
             ctx.strokeStyle = "#000";
-            ctx.strokeText(myName, dx, dy);
+            ctx.strokeText(myName, c.displayX, c.displayY);
             ctx.fillStyle = "#fff";
-            ctx.fillText(myName, dx, dy);
+            ctx.fillText(myName, c.displayX, c.displayY);
           }
         }
       }

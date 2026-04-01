@@ -330,6 +330,16 @@ gcloud compute firewall-rules list --filter="network=default"
 - The old PEM cert files (`/tmp/wt-cert.pem`, `/tmp/wt-key.pem`) must be removed before restart (owned by previous process user). `deploy.sh` handles this.
 - Do NOT use `pkill -f webtransport` over SSH — the pattern matches the SSH command itself and kills the session. Use the PID file instead.
 
+## Background Agents on Push
+
+Before every `git push`, launch two background agents in parallel:
+
+1. **PRD updater** — Reads the full codebase (`src/main.rs`, `index.html`, `Cargo.toml`, `Dockerfile`, `deploy.sh`) and rewrites `PRDs/agar-io-clone.md` so it contains enough detail for Claude to one-shot recreate the entire project from scratch. This means: complete protocol specs, binary formats, all constants, full game logic, rendering pipeline, networking architecture, deployment setup, and every non-obvious implementation detail. The PRD should be a standalone document — someone with no access to the repo should be able to rebuild it faithfully.
+
+2. **README updater** — Reads the current state of the project and updates `README.md` to reflect the latest user-facing information: features, how to play, screenshots, browser support, and deployment.
+
+Both agents should read the actual source files (not just CLAUDE.md) to ensure accuracy.
+
 ## Conventions
 
 - No frameworks on the client — vanilla JS only
