@@ -183,7 +183,7 @@
         const dx = tx - c.x, dy = ty - c.y;
         const dist = Math.sqrt(dx * dx + dy * dy);
         if (dist > 1) {
-          const maxSpd = 4.4 * Math.pow(c.mass, -0.15);
+          const maxSpd = 6.6 * Math.pow(c.mass, -0.15);
           const spd = maxSpd * Math.min(dist / CURSOR_DISTANCE, 1.0);
           c.x = clamp(c.x + (dx / dist) * spd, c.radius, MAP_W - c.radius);
           c.y = clamp(c.y + (dy / dist) * spd, c.radius, MAP_H - c.radius);
@@ -739,7 +739,10 @@
         }
         ctx.fillStyle = isSelf ? "#ffff44" : "#fff";
         const name = nameCache.get(entry.id) || `Player ${entry.id}`;
+        ctx.textAlign = "left";
         ctx.fillText(`${rank}. ${name}`, x + 12, ey + 16);
+        ctx.textAlign = "right";
+        ctx.fillText(Math.round(entry.mass), x + w - 12, ey + 16);
       }
     }
 
@@ -844,7 +847,7 @@
       // Server stats
       const bp = serverStats.budgetPct;
       ctx.fillStyle = bp > 80 ? "#f44" : bp > 50 ? "#ff0" : "#0f0";
-      ctx.fillText(`Srv: ${bp.toFixed(1)}% ${serverStats.tickUs}us`, x + 8, y + 60);
+      ctx.fillText(`Srv: ${bp.toFixed(1)}% ${(serverStats.tickUs / 1000).toFixed(3)}ms`, x + 8, y + 60);
       ctx.fillStyle = "#0f0";
       const memStr = serverStats.memKb > 1024 ? `${(serverStats.memKb / 1024).toFixed(1)}MB` : `${serverStats.memKb}KB`;
       ctx.fillText(`${serverStats.players}p | ${memStr}`, x + 8, y + 74);

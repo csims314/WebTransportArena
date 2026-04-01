@@ -37,7 +37,7 @@ const MAP_H: f32 = 5000.0;
 const START_MASS: f32 = 10.0;
 const MAX_CELLS: usize = 16;
 const RADIUS_FACTOR: f32 = 5.0;
-const BASE_SPEED: f32 = 4.4;
+const BASE_SPEED: f32 = 6.6;
 const SPEED_EXPONENT: f32 = -0.15;
 
 const PELLET_COUNT: usize = 1000;
@@ -89,17 +89,61 @@ const MAX_STREAM_BUFFER: usize = 65536; // 64 KB leftover buffer cap
 const STREAM_MSG_RATE_TICKS: u32 = 4;   // min ticks (200ms) between stream messages per client
 
 // Bots
-const MIN_PLAYERS: usize = 20;
-const BOT_WANDER_TICKS: u32 = 60;
-const BOT_PELLET_RANGE: f32 = 200.0;
-const BOT_FLEE_RANGE: f32 = 300.0;
-const BOT_CHASE_RANGE: f32 = 250.0;
+const MIN_PLAYERS: usize = 40;
 
 const BOT_NAMES: &[&str] = &[
     "Munch", "Blob", "NomNom", "Chomper", "Jelly",
     "Dot", "Splat", "Goober", "Nibble", "Morsel",
     "Snack", "Gulp", "Bloop", "Ooze", "Wiggles",
 ];
+
+// Bot personality system
+struct BotParams {
+    flee_ratio: f32,
+    flee_range: f32,
+    chase_range: f32,
+    chase_ratio: f32,
+    chase_bots: bool,
+    split_chance: f32,
+    pellet_range: f32,
+    wander_min: u32,
+    wander_max: u32,
+    eject_chance: f32,
+    edge_bias: f32,
+}
+
+fn bot_params(personality: u8) -> BotParams {
+    match personality {
+        0 => BotParams { // Grazer — passive pellet farmer
+            flee_ratio: 1.05, flee_range: 400.0,
+            chase_range: 100.0, chase_ratio: 1.5, chase_bots: false,
+            split_chance: 0.0, pellet_range: 350.0,
+            wander_min: 80, wander_max: 140,
+            eject_chance: 0.0, edge_bias: 0.0,
+        },
+        1 => BotParams { // Hunter — aggressive predator
+            flee_ratio: 1.5, flee_range: 200.0,
+            chase_range: 400.0, chase_ratio: 1.1, chase_bots: true,
+            split_chance: 0.15, pellet_range: 150.0,
+            wander_min: 15, wander_max: 40,
+            eject_chance: 0.0, edge_bias: 0.0,
+        },
+        2 => BotParams { // Opportunist — balanced, context-sensitive
+            flee_ratio: 1.2, flee_range: 300.0,
+            chase_range: 250.0, chase_ratio: 1.3, chase_bots: true,
+            split_chance: 0.08, pellet_range: 200.0,
+            wander_min: 40, wander_max: 80,
+            eject_chance: 0.02, edge_bias: 0.0,
+        },
+        _ => BotParams { // Coward — survival-focused, edge-hugger
+            flee_ratio: 1.0, flee_range: 500.0,
+            chase_range: 80.0, chase_ratio: 1.1, chase_bots: false,
+            split_chance: 0.0, pellet_range: 250.0,
+            wander_min: 100, wander_max: 200,
+            eject_chance: 0.0, edge_bias: 0.6,
+        },
+    }
+}
 
 // Spatial grid
 const GRID_SIZE: f32 = 200.0;
@@ -164,6 +208,7 @@ struct Player {
     wander_dx: f32,
     wander_dy: f32,
     ai_cooldown: u8,  // ticks until next AI re-evaluation (holds direction between evals)
+    personality: u8,   // 0=Grazer, 1=Hunter, 2=Opportunist, 3=Coward, 255=human
 }
 
 impl Player {
@@ -175,7 +220,7 @@ impl Player {
             target_x: 0.0, target_y: 0.0,
             last_input_seq: 0, prev_actions: 0,
             name, color, eject_cooldown: 0,
-            is_bot: false, wander_ticks: 0, wander_dx: 0.0, wander_dy: 0.0, ai_cooldown: 0,
+            is_bot: false, wander_ticks: 0, wander_dx: 0.0, wander_dy: 0.0, ai_cooldown: 0, personality: 255,
         }
     }
 
@@ -950,11 +995,16 @@ fn tick_room(room: &Room) {
         let color = (bot_id % 12) as u8;
         let mut bot = Player::new(BOT_NAMES[name_idx].to_string(), color);
         bot.is_bot = true;
+        let roll = rand_f32();
+        bot.personality = if roll < 0.35 { 0 } else if roll < 0.50 { 1 } else if roll < 0.85 { 2 } else { 3 };
         // Random initial wander direction
         let angle = rand_f32() * std::f32::consts::TAU;
         bot.wander_dx = angle.cos();
         bot.wander_dy = angle.sin();
-        bot.wander_ticks = (rand_f32() * BOT_WANDER_TICKS as f32) as u32 + 20;
+        let p = bot_params(bot.personality);
+        bot.wander_ticks = p.wander_min + (rand_f32() * (p.wander_max - p.wander_min) as f32) as u32;
+        // Randomize bot starting mass (even distribution 10..500)
+        bot.cells[0].mass = START_MASS + rand_f32() * 490.0;
         let _ = room.event_tx.send((u64::MAX, format!("!name:{bot_id}:{}", BOT_NAMES[name_idx])));
         players.insert(bot_id, bot);
     }
@@ -995,11 +1045,12 @@ fn tick_room(room: &Room) {
             None => continue,
         };
 
-        // Only re-evaluate AI every 5 ticks (250ms) — prevents oscillation
+        // Only re-evaluate AI every N ticks — prevents oscillation
         bot.ai_cooldown = bot.ai_cooldown.saturating_sub(1);
         if bot.ai_cooldown > 0 { continue; }
         bot.ai_cooldown = 5;
 
+        let params = bot_params(bot.personality);
         let (bx, by) = bot.center_of_mass();
         let br = bot.cells.iter().map(|c| c.radius()).fold(0.0f32, f32::max);
         bot.wander_ticks = bot.wander_ticks.saturating_sub(5);
@@ -1015,7 +1066,7 @@ fn tick_room(room: &Room) {
             let dx = cx - bx;
             let dy = cy - by;
             let dist = (dx * dx + dy * dy).sqrt();
-            if dist < BOT_FLEE_RANGE && cr > br * 1.2 {
+            if dist < params.flee_range && cr > br * params.flee_ratio {
                 flee_dx -= dx / dist.max(1.0);
                 flee_dy -= dy / dist.max(1.0);
                 flee = true;
@@ -1029,16 +1080,16 @@ fn tick_room(room: &Room) {
             continue;
         }
 
-        // Priority 2: Chase smaller nearby player cells
-        let mut best_dist = BOT_CHASE_RANGE;
+        // Priority 2: Chase smaller nearby cells
+        let mut best_dist = params.chase_range;
         let mut chase_target = None;
         for &(pid, cx, cy, cr, is_bot_target) in &other_cells {
             if pid == bot_id { continue; }
-            if is_bot_target { continue; }
+            if is_bot_target && !params.chase_bots { continue; }
             let dx = cx - bx;
             let dy = cy - by;
             let dist = (dx * dx + dy * dy).sqrt();
-            if dist < best_dist && br > cr * EAT_RATIO {
+            if dist < best_dist && br > cr * params.chase_ratio {
                 best_dist = dist;
                 chase_target = Some((dx, dy, dist));
             }
@@ -1046,15 +1097,22 @@ fn tick_room(room: &Room) {
         if let Some((dx, dy, dist)) = chase_target {
             bot.target_x = dx / dist.max(0.01);
             bot.target_y = dy / dist.max(0.01);
-            if dist < SPLIT_LAUNCH_SPEED * SPLIT_LAUNCH_TICKS as f32 * 2.0 && rand_f32() < 0.05 {
+            if dist < SPLIT_LAUNCH_SPEED * SPLIT_LAUNCH_TICKS as f32 * 2.0 && rand_f32() < params.split_chance {
                 action |= 1;
             }
+            // Hunter: hold chase direction longer (500ms)
+            if bot.personality == 1 { bot.ai_cooldown = 10; }
             bot.prev_actions = action;
             continue;
         }
 
+        // Random eject (Opportunist: mimics accidental W-taps)
+        if params.eject_chance > 0.0 && bot.total_mass() > 200.0 && rand_f32() < params.eject_chance {
+            action |= 2;
+        }
+
         // Priority 3: Seek nearest pellet
-        let mut best_pellet_dist = BOT_PELLET_RANGE;
+        let mut best_pellet_dist = params.pellet_range;
         let mut pellet_target = None;
         for &(px, py) in &pellet_positions {
             let dx = px - bx;
@@ -1075,9 +1133,25 @@ fn tick_room(room: &Room) {
         // Priority 4: Wander
         if bot.wander_ticks == 0 {
             let angle = rand_f32() * std::f32::consts::TAU;
-            bot.wander_dx = angle.cos();
-            bot.wander_dy = angle.sin();
-            bot.wander_ticks = (rand_f32() * BOT_WANDER_TICKS as f32) as u32 + 20;
+            let mut wx = angle.cos();
+            let mut wy = angle.sin();
+            // Edge bias (Coward: wander toward nearest corner)
+            if params.edge_bias > 0.0 {
+                let edge_dx = if bx < MAP_W / 2.0 { -1.0 } else { 1.0 };
+                let edge_dy = if by < MAP_H / 2.0 { -1.0 } else { 1.0 };
+                wx = wx * (1.0 - params.edge_bias) + edge_dx * params.edge_bias;
+                wy = wy * (1.0 - params.edge_bias) + edge_dy * params.edge_bias;
+                let len = (wx * wx + wy * wy).sqrt().max(0.01);
+                wx /= len;
+                wy /= len;
+            }
+            bot.wander_dx = wx;
+            bot.wander_dy = wy;
+            bot.wander_ticks = params.wander_min + (rand_f32() * (params.wander_max - params.wander_min) as f32) as u32;
+        }
+        // Spontaneous split while wandering (Hunter/Opportunist)
+        if (bot.personality == 1 || bot.personality == 2) && rand_f32() < 0.01 {
+            action |= 1;
         }
         bot.target_x = bot.wander_dx;
         bot.target_y = bot.wander_dy;
