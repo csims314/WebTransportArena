@@ -18,8 +18,8 @@
 project/
   Cargo.toml           # binary name: webtransport-chat
   Cargo.lock
-  src/main.rs          # entire server (~2100 lines)
-  index.html           # entire client (inline JS, ~1355 lines)
+  src/main.rs          # entire server (~2155 lines)
+  index.html           # entire client (inline JS, ~1358 lines)
   Dockerfile           # multi-stage: rust:1.94-slim -> debian:bookworm-slim
   deploy.sh            # production deploy to GCE VM
   .gitignore           # /target, *.key
@@ -204,6 +204,39 @@ type Rooms = Arc<RwLock<HashMap<String, Arc<Room>>>>;
 type Sessions = Arc<RwLock<HashMap<String, Session>>>;
 ```
 
+### Snapshot Extraction Structs (SnapPlayer / SnapEjected)
+
+To minimize the time the world mutex is held, snapshot data is extracted into lightweight read-only copies before building per-client datagrams. This lets datagram reader tasks apply new inputs while snapshots are being serialized.
+
+```rust
+struct SnapCell {
+    id: u16,
+    x: f32, y: f32,
+    radius: f32,
+}
+
+struct SnapPlayer {
+    color: u8,
+    last_input_seq: u32,
+    cell_count: u16,
+    death_tick: u32,
+    spectate_target: Option<u64>,
+    spectate_cam: (f32, f32, f32),
+    cam_x: f32, cam_y: f32,      // center of mass
+    zoom: f32,
+    view_r: f32,                  // viewport radius
+    cells: Vec<SnapCell>,
+}
+
+struct SnapEjected {
+    x: f32, y: f32,
+    radius: f32,
+    color: u8,
+}
+```
+
+The extraction happens at the end of `tick_room()` after all game logic is complete. All player data (including pre-computed center_of_mass, zoom, and viewport_radius) and ejected mass data (with radius pre-computed from mass via `mass_to_radius()`) are copied into these structs. Then `drop(world)` releases the mutex. The subsequent per-client snapshot building loop operates only on these extracted copies and the clients mutex.
+
 ### Tick Profiling (Debug Dashboard)
 
 ```rust
@@ -296,7 +329,9 @@ The tick loop runs in a dedicated `tokio::spawn` task. It sleeps for `TICK_MS/2`
 
 18. **Broadcast viruses** (every 20 ticks = 1s, offset `tick % 20 == 5`): `!viruses:<x as i32>:<y as i32>;...`.
 
-19. **Build per-client datagram snapshots**: Quantized positions with hard MTU budget. Ejected mass included only on even ticks (staggered). See section 5.3 for full binary format.
+19. **Extract snapshot data (SnapPlayer/SnapEjected), release world mutex**: After all game logic completes, the server copies all player and ejected mass data into lightweight `SnapPlayer` and `SnapEjected` structs. Player center_of_mass, zoom, and viewport_radius are pre-computed. Ejected mass radius is pre-computed from mass. The `include_ejected` flag (`tick % 2 == 0`) controls whether ejected data is extracted (staggered). After extraction, `drop(world)` releases the world mutex, allowing datagram reader tasks to apply new player inputs concurrently while snapshots are being serialized.
+
+20. **Build per-client datagram snapshots**: Using only the extracted SnapPlayer/SnapEjected data and the clients mutex. Quantized positions with hard MTU budget. See section 5.3 for full binary format.
 
 ### Connection Handling (`handle_client()`)
 
@@ -377,7 +412,7 @@ No external base64 crate. Manual 3-byte-to-4-char encoding with standard alphabe
 
 ### Locking Order
 
-Always lock `world` before `clients`. Never reversed. This prevents deadlock.
+Always lock `world` before `clients`. Never reversed. This prevents deadlock. The snapshot extraction pattern (copying data from world into SnapPlayer/SnapEjected, then dropping the world lock before locking clients for snapshot building) further reduces contention.
 
 ### Concurrency Model
 
@@ -562,9 +597,9 @@ Type 4 - EJECTED (6 bytes each, quantized, only on even ticks):
 - Ejected mass is sorted by ascending distance from camera.
 - When the MTU budget is exhausted, far-away entities are the first to be dropped.
 
-**Ejected mass staggering:**
+**Ejected mass staggering (server side):**
 - Ejected mass is only included in snapshots on even ticks (`tick % 2 == 0`). This halves the bandwidth for ejected mass.
-- The client holds the last received ejected mass data between ticks.
+- The SnapEjected extraction is skipped entirely on odd ticks (empty Vec), so no unnecessary copying occurs.
 
 **What is NOT in datagram snapshots (moved to reliable stream):**
 - Viruses (sent via `!viruses:` every 20 ticks)
@@ -603,9 +638,9 @@ All messages are UTF-8 text lines terminated by `\n`.
 
 ### 5.5 Snapshot Viewport Filtering
 
-For each client, the server computes a viewport:
-- **Alive**: camera = center_of_mass, zoom = `(64.0 / total_mass).min(1.0).powf(0.4).clamp(0.05, 1.0)`, viewport_radius = `(1200.0 / zoom).max(600.0)`.
-- **Dead spectating**: camera follows killer. If killer exists, zoom = `killer.zoom().max(0.3)`, viewport radius = `(1200.0 / zoom).max(600.0).min(800.0)`. If killer gone, uses last known spectate_cam with viewport 800.
+For each client, the server computes a viewport from the extracted SnapPlayer data:
+- **Alive**: camera = center_of_mass (pre-computed in SnapPlayer.cam_x/cam_y), zoom = `(64.0 / total_mass).min(1.0).powf(0.4).clamp(0.05, 1.0)` (pre-computed in SnapPlayer.zoom), viewport_radius = `(1200.0 / zoom).max(600.0)` (pre-computed in SnapPlayer.view_r).
+- **Dead spectating**: camera follows killer. If killer exists in snap_players, zoom = `killer.zoom.max(0.3)`, viewport radius = `(1200.0 / zoom).max(600.0).min(800.0)`. If killer gone, uses last known spectate_cam with viewport 800.
 - **No player found**: defaults to map center, zoom 0.5, viewport 1200.
 
 Only entities within viewport_radius_squared of the camera center are included.
@@ -699,6 +734,9 @@ let leaderboard = [];               // [{id, mass}] (from reliable stream)
 let serverStats = {tickUs:0, players:0, budgetPct:0, memKb:0, peakUs:0, cells:0, ejected:0, clients:0};
 let reliableViruses = [];           // [{x, y}] (from reliable stream, every ~1s)
 
+// Hold buffers for staggered data
+let heldEjected = [];               // [{x, y, radius, color}] -- persists across ticks
+
 const killFeed = [];                 // [{text, color, time}]
 let selfState = null;                // {id, lastInputSeq, cellCount}
 let myCells = [];                    // predicted own cells [{x, y, errX, errY, mass, radius, color, cellId}]
@@ -713,7 +751,20 @@ let dgWriter = null, clientTickHandle = null;
 let streamWriter = null, activeTransport = null;
 ```
 
-### 6.5 Input System
+### 6.5 Hold Buffers for Staggered Data
+
+The server sends ejected mass only on even ticks to halve bandwidth. Without a hold buffer, the client would render ejected mass for one tick and then see it vanish on odd ticks, causing flicker.
+
+**`heldEjected`** persists the last received ejected mass array across ticks that omit it. In `onSnapshot()`:
+```javascript
+if (snap.ejected.length > 0) heldEjected = snap.ejected;
+```
+
+The render loop always draws from `heldEjected` rather than the raw snapshot's ejected array. This means ejected mass stays visible until the next even-tick snapshot arrives with updated data.
+
+The hold buffer is cleared on `resetGameState()` (new game) and on "Play Again" (via the full `heldEjected = []` reset).
+
+### 6.6 Input System
 
 **Mouse**: `mousemove` on canvas. Convert screen offset from center to game-world units (divide by zoom). Normalize to unit vector with 5px deadzone.
 
@@ -739,7 +790,7 @@ let streamWriter = null, activeTransport = null;
 7. Push to inputBuffer and inputSendTimes for reconciliation.
 8. Cap inputBuffer at 200, prune old inputSendTimes.
 
-### 6.6 Snapshot Processing
+### 6.7 Snapshot Processing
 
 **`parseSnapshot(raw)`**: Reads the tagged entity block format with quantized positions. Returns `{tick, camX, camY, zoom, cells[], ejected[], self_state}`.
 
@@ -752,26 +803,27 @@ Decoding for each entity type:
 **`onSnapshot(raw)`**:
 1. Parse snapshot.
 2. Skip if tick <= lastProcessedTick (stale).
-3. Update cellVisuals for other players' cells (set target positions tx/ty/tr for exponential smoothing; new cells snap immediately).
-4. Remove cells not seen for 500ms (delete from cellVisuals and wobblePhases).
-5. Track packet loss from tick gaps.
-6. Update camera targets from server snapshot header.
-7. **Self-state reconciliation** (if selfState present and myId known):
+3. **Update hold buffers**: If `snap.ejected.length > 0`, update `heldEjected = snap.ejected`. This persists ejected mass across odd ticks when the server omits it.
+4. Update cellVisuals for other players' cells (set target positions tx/ty/tr for exponential smoothing; new cells snap immediately).
+5. Remove cells not seen for 500ms (delete from cellVisuals and wobblePhases).
+6. Track packet loss from tick gaps.
+7. Update camera targets from server snapshot header.
+8. **Self-state reconciliation** (if selfState present and myId known):
    - If server cells exist for our player: set alive=true, save old predicted positions, rebuild myCells from server state (recover mass as `radius^2 / RADIUS_FACTOR^2`), replay unconfirmed inputs (those with seq > lastInputSeq), compute reconciliation error (old predicted - new reconciled) as decaying offset.
    - If cellCount == 0: player is dead. Set alive=false, clean up wobblePhases for own cells, clear myCells, set deathTime.
-8. RTT: EWMA `smoothRtt = smoothRtt * 0.9 + (now - sendTime) * 0.1`.
-9. **Adaptive interpolation delay**: Track snapshot interval jitter. `interpDelay = clamp(smoothInterval + 2*smoothJitter, INTERP_DELAY_MIN, INTERP_DELAY_MAX)`.
-10. **Clock sync**: `clockOffset = EWMA(now - rtt/2 - tick*TICK_MS)` with 0.98/0.02 weighting.
-11. Push to interpBuffer (capped at 30) with server-time timestamp.
+9. RTT: EWMA `smoothRtt = smoothRtt * 0.9 + (now - sendTime) * 0.1`.
+10. **Adaptive interpolation delay**: Track snapshot interval jitter. `interpDelay = clamp(smoothInterval + 2*smoothJitter, INTERP_DELAY_MIN, INTERP_DELAY_MAX)`.
+11. **Clock sync**: `clockOffset = EWMA(now - rtt/2 - tick*TICK_MS)` with 0.98/0.02 weighting.
+12. Push to interpBuffer (capped at 30) with server-time timestamp.
 
-### 6.7 Interpolation
+### 6.8 Interpolation
 
 **`getInterpState(now)`**: Finds two bracketing snapshots around `now - interpDelay` in the interpBuffer.
 - If found: returns `{a, b, t}` where t is the lerp factor.
 - If render time is ahead of all snapshots: extrapolate up to `EXTRAP_MAX_MS / dt`.
 - If only one snapshot: return it as both a and b with t=1.
 
-### 6.8 Client-Side Prediction
+### 6.9 Client-Side Prediction
 
 **`moveCellsToTarget(cells, dirX, dirY, scale)`**: Mirrors server movement logic exactly.
 - Compute center of mass.
@@ -784,7 +836,7 @@ Called in the render loop with `scale = dt / TICK_MS`.
 
 **Error decay**: After reconciliation, the difference between old predicted position and new reconciled position is stored as `errX/errY`. This decays with halflife 100ms: `err *= pow(0.5, dt/100)`. Snaps to zero below 0.01. Display position = predicted + decaying error.
 
-### 6.9 Rendering Pipeline
+### 6.10 Rendering Pipeline
 
 **`render()`** via requestAnimationFrame:
 
@@ -807,7 +859,7 @@ Called in the render loop with `scale = dt / TICK_MS`.
 
 8. **Apply world transform**: translate to center, scale by zoom, translate to camera. Uses `Math.round(camX * zoom) / zoom` for pixel-snapping.
 
-9. **Draw ejected mass** from latest snapshot in interpBuffer (staggered: only sent every other tick, hold last). 0.8 alpha. Colored circles using CELL_COLORS.
+9. **Draw ejected mass from hold buffer** (`heldEjected`): Since the server staggers ejected mass (only sent on even ticks), the client always draws from `heldEjected` which persists the last received ejected data. 0.8 alpha. Colored circles using CELL_COLORS.
 
 10. **Draw viruses** from `reliableViruses` (updated ~1s via reliable stream): 20-spike star shape, base radius = sqrt(100)*5 = 50, alternating inner/outer (0.85x/1.15x). Green (#33ff33) fill, #20cc20 stroke, 0.6 alpha.
 
@@ -836,7 +888,7 @@ Called in the render loop with `scale = dt / TICK_MS`.
 
 16. **Snapshot timeout**: If alive, connected, and no snapshots for 3s, force full reconnect (tears down transport, resets state, calls main() again). Skipped when dead.
 
-### 6.10 Wobble/Jelly Effect
+### 6.11 Wobble/Jelly Effect
 
 Each cell gets a persistent set of wobble phases (per cellId, stored in `wobblePhases` Map). Each of WOBBLE_POINTS (30) boundary points has 3 parameters stored in a Float32Array(90):
 - `phases[i*3]`: phase offset (random 0..2pi)
@@ -851,7 +903,7 @@ Falls back to `ctx.arc()` when screen radius < WOBBLE_MIN_SCREEN_R (12px).
 
 Pre-allocated Float32Array scratch buffers (`_wobblePx`, `_wobblePy`) of WOBBLE_POINTS length to avoid per-frame GC.
 
-### 6.11 Cell Rendering
+### 6.12 Cell Rendering
 
 `drawCell(x, y, radius, colorIdx, name, showName, cellId, time)`:
 1. Fill color from CELL_COLORS[colorIdx % 12].
@@ -859,7 +911,7 @@ Pre-allocated Float32Array scratch buffers (`_wobblePx`, `_wobblePy`) of WOBBLE_
 3. Fill + stroke (darkened 0.7x via `darkenColor()`, lineWidth = max(3, radius*0.06)).
 4. If showName and name and screenRadius > 20: bold text, max(12, radius*0.4)px. Black stroke outline (lineWidth 3) + white fill.
 
-### 6.12 Connection Logic
+### 6.13 Connection Logic
 
 **`connect(roomName)`**:
 1. Check WebTransport API availability.
@@ -878,11 +930,11 @@ Pre-allocated Float32Array scratch buffers (`_wobblePx`, `_wobblePy`) of WOBBLE_
 
 **`main(roomName)`**: Retry loop with exponential backoff. Max 10 retries. Delay: `min(1000 * retries, 5000)`. On WebTransport not supported: show error and stop. Generation tracking prevents stale retry loops from interfering with new connections.
 
-**`resetGameState()`**: Full state reset on new game. Clears all Maps (pellets, nameCache, cellVisuals, wobblePhases, inputSendTimes), arrays (interpBuffer, inputBuffer, killFeed, recentInputs), counters, camera state, leaderboard, reliableViruses, serverStats.
+**`resetGameState()`**: Full state reset on new game. Clears all Maps (pellets, nameCache, cellVisuals, wobblePhases, inputSendTimes), arrays (interpBuffer, inputBuffer, killFeed, recentInputs), counters, camera state, leaderboard, reliableViruses, heldEjected, serverStats.
 
 **Play Again**: Sends `!respawn\n` on stream writer. Resets local prediction state but keeps connection alive. Clears myCells, selfState, inputBuffer, interpBuffer, cellVisuals, wobblePhases, inputSendTimes, killFeed, recentInputs, resets inputSeq.
 
-### 6.13 Reliable Stream Message Handling
+### 6.14 Reliable Stream Message Handling
 
 Client processes these messages from the reliable bidi stream:
 
@@ -901,7 +953,7 @@ Client processes these messages from the reliable bidi stream:
 | `!dead:` | Parse player_id, if matches myId and alive: set alive=false, clear myCells, set deathTime |
 | `!error:` | Clear sessionToken |
 
-### 6.14 Click Handler
+### 6.15 Click Handler
 
 Clicking on the "[Debug Dashboard]" text in the HUD (coordinates checked: x=10..200, y within HUD text area offset 108-126) opens `/debug` in a new tab.
 
@@ -1063,7 +1115,7 @@ The `drawChart()` helper draws generic line charts with grid lines, threshold li
 
 29. **Bandwidth tracking**: Global `AtomicU64` counters for bytes sent and received, incremented on every IO operation. Sampled per tick into TickLog. The debug dashboard computes instantaneous KB/s rates from consecutive cumulative values.
 
-30. **Ejected mass is staggered**: Only included in datagram snapshots on even ticks (`tick % 2 == 0`). The client holds the last received ejected mass data and renders it until the next update arrives.
+30. **Ejected mass staggering and hold buffers**: Server only includes ejected mass in snapshots on even ticks (`tick % 2 == 0`). The client maintains `heldEjected` -- a hold buffer that persists the last received ejected mass data across ticks that omit it. This prevents visual flicker (ejected mass appearing/disappearing every other frame). The hold buffer is updated only when the snapshot contains ejected data (`snap.ejected.length > 0`), ensuring odd-tick snapshots leave the previous ejected data intact.
 
 31. **Quantized snapshot format**: Player cells use 10 bytes (was 19 with f32 positions), ejected mass uses 6 bytes (was 13). Positions are camera-relative i16 at 1/4 unit precision. Radius is u8 integer. This roughly halves datagram size, critical for staying within the 1150-byte MTU budget.
 
@@ -1074,3 +1126,5 @@ The `drawChart()` helper draws generic line charts with grid lines, threshold li
 34. **Killer camera capture order**: Killer positions are captured into a HashMap BEFORE cells are removed from eaten players. This is critical for chain-eat scenarios where the eater might also be eaten in the same tick -- the pre-capture ensures dead players get a valid spectate camera.
 
 35. **The leaderboard display** on the client shows the player's own rank even if they're not in the top 10, by computing rank from the filtered leaderboard and replacing the 10th entry.
+
+36. **World mutex early release via SnapPlayer/SnapEjected extraction**: After all game logic in `tick_room()` completes, all data needed for snapshot building is copied into lightweight `SnapPlayer` and `SnapEjected` structs. The world mutex is then explicitly dropped before the per-client snapshot building loop begins. This allows datagram reader tasks (which need the world mutex to apply player inputs) to proceed concurrently with snapshot serialization. The snapshot building loop only needs the clients mutex. Pre-computed fields in SnapPlayer include center_of_mass (cam_x/cam_y), zoom, and viewport_radius. Pre-computed fields in SnapEjected include radius (from mass via `mass_to_radius()`).

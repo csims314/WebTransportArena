@@ -35,7 +35,7 @@ cargo run
 - Authoritative server at 20 Hz tick rate
 - Quantized snapshot protocol with hard MTU budget (1150 bytes) -- positions encoded as i16 offsets from camera center at 1/4 game-unit precision, radii as u8, priority-sorted by distance with own cells always first
 - Tagged entity format: type tag + count + per-entity size, allowing graceful skip of unknown types
-- Ejected mass staggered to every other tick to reduce datagram size
+- Ejected mass staggered to every other tick to reduce datagram size; client hold buffer persists last received data so ejected mass renders at full 20Hz without flicker
 - Leaderboard, server stats, and viruses sent via reliable stream instead of datagrams to stay within MTU budget
 - Client-side prediction with server reconciliation (rollback unconfirmed inputs)
 - Frame-rate-independent exponential smoothing for other players
@@ -56,6 +56,8 @@ The client runs a three-layer smoothing system designed for 60fps rendering on a
 3. **Camera** -- follows the mass-weighted centroid of own cells with frame-rate-independent smoothing (40ms halflife), plus zoom smoothing (80ms halflife). The final camera translation is pixel-snapped to eliminate shimmer on the grid.
 
 All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame-rate-independent.
+
+**Hold Buffers** -- The server staggers ejected mass to every other tick to save datagram space. Without compensation, this would cause visible 10Hz flicker. The client uses a hold buffer pattern: when a snapshot includes ejected mass data, it is cached; on ticks that omit it, the cached data is rendered instead. This extends naturally to any future staggered entity type.
 
 **UI/HUD**
 - Leaderboard (top 10 by mass, shows your rank if outside top 10)
@@ -123,7 +125,8 @@ Direction + actions       -datagram->  Apply inputs, move cells
 Parse quantized snapshot  <-datagram-  Tagged entity format (MTU-budgeted):
   -> reconcile own cells (rollback)      [tag, count, size_per] per section
   -> error decay smoothing               Player cells: i16 offsets, u8 radius
-  -> smooth other players (60ms)         Ejected mass: staggered every 2nd tick
+  -> hold buffer for staggered entities  Ejected mass: staggered every 2nd tick
+  -> smooth other players (60ms)         World lock released before serialization
   -> render at 60fps (pixel-snapped)     Self-state: input ack + cell count
 
 Pellet map (local)        <--stream--  Delta-encoded pellet spawn/eat
@@ -138,7 +141,7 @@ Debug dashboard at /debug              Tick profiling ring buffer (1200 samples)
   bandwidth charts (KB/s)                memory + player tracking
 ```
 
-The server is a single Rust binary (`src/main.rs`, ~2100 lines) with the client (`index.html`, ~1350 lines) embedded at compile time via `include_str!`. No build step for the client. See `CLAUDE.md` for the full protocol specification and deployment details.
+The server is a single Rust binary (`src/main.rs`, ~2150 lines) with the client (`index.html`, ~1360 lines) embedded at compile time via `include_str!`. No build step for the client. The tick loop extracts lightweight snapshot copies (SnapPlayer/SnapEjected structs) and releases the world mutex before building per-client datagrams, so input readers are not blocked during serialization. See `CLAUDE.md` for the full protocol specification and deployment details.
 
 ## Configuration
 
