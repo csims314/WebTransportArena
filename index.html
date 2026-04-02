@@ -437,7 +437,8 @@
       const sCamY = view.getFloat32(off, true); off += 4;
       const sZoom = view.getFloat32(off, true); off += 4;
 
-      const cells = [], ejected = [];
+      const cells = [];
+      let ejected = null; // null = section absent (odd tick), [] = present but empty
       let self_state = null;
 
       while (off < raw.byteLength) {
@@ -458,6 +459,8 @@
             cells.push({owner, cellId, x: sCamX + dx / 4, y: sCamY + dy / 4, radius, color});
           }
         } else if (etype === E_EJECTED) {
+          // Section present — even empty means "server says there's nothing here"
+          ejected = [];
           // 6 bytes: [i16 dx, i16 dy, u8 radius_q, u8 color]
           for (let i = 0; i < count; i++) {
             const dx = view.getInt16(off, true); off += 2;
@@ -492,8 +495,8 @@
       if (snap.tick <= lastProcessedTick) return;
       hideStatus();
 
-      // Update hold buffers for staggered data (only when server sends data)
-      if (snap.ejected.length > 0) heldEjected = snap.ejected;
+      // Update hold buffers for staggered data (null = section absent, [] = present but empty)
+      if (snap.ejected !== null) heldEjected = snap.ejected;
 
       // Update visual targets for other players' cells
       const seenCells = new Set();

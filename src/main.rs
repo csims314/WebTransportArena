@@ -1472,8 +1472,10 @@ fn tick_room(room: &Room) {
         snap_buf[cell_section_start + 1..cell_section_start + 3]
             .copy_from_slice(&cell_count_written.to_le_bytes());
 
-        // Ejected mass: quantized, 6 bytes each, priority-culled (only even ticks)
-        if include_ejected && !visible_ejected.is_empty() {
+        // Ejected mass: quantized, 6 bytes each, priority-culled (even ticks only)
+        // Always send the section header on even ticks (even if count=0) so the client
+        // can distinguish "server omitted this section (odd tick)" from "nothing visible".
+        if include_ejected {
             let ej_section_start = snap_buf.len();
             snap_buf.push(ENTITY_EJECTED);
             snap_buf.extend_from_slice(&0u16.to_le_bytes()); // placeholder
