@@ -168,7 +168,7 @@
     let leaderboard = []; // [{id, mass}]
 
     // Server stats (from reliable stream)
-    let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0, clients: 0};
+    let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0, clients: 0, bots: 0};
 
     // Viruses (from reliable stream, updated every ~1s)
     let reliableViruses = []; // [{x, y}]
@@ -907,7 +907,7 @@
       ctx.fillStyle = "#0f0";
       ctx.fillText(`Cells: ${serverStats.cells} | Eject: ${serverStats.ejected}`, x + 8, y + 76);
       const memStr = serverStats.memKb > 1024 ? `${(serverStats.memKb / 1024).toFixed(1)}MB` : `${serverStats.memKb}KB`;
-      ctx.fillText(`${serverStats.players}p (${serverStats.clients} online) | ${memStr}`, x + 8, y + 90);
+      ctx.fillText(`${serverStats.clients} players | ${serverStats.bots} bots | ${memStr}`, x + 8, y + 90);
       ctx.fillStyle = "#888";
       ctx.fillText(`ID: ${myId !== null ? myId : '—'}`, x + 8, y + 106);
       ctx.fillStyle = "#4af";
@@ -1190,10 +1190,16 @@
               pellets.set(parseInt(id), {x: parseFloat(x), y: parseFloat(y), color: parseInt(color)});
             }
           } else if (line.startsWith("!pellet:spawn:")) {
-            const parts = line.slice(14).split(":");
-            pellets.set(parseInt(parts[0]), {x: parseFloat(parts[1]), y: parseFloat(parts[2]), color: parseInt(parts[3])});
+            // Batched: !pellet:spawn:id:x:y:c;id:x:y:c;...
+            const entries = line.slice(14).split(";").filter(s => s.length > 0);
+            for (const e of entries) {
+              const [id, x, y, color] = e.split(":");
+              pellets.set(parseInt(id), {x: parseFloat(x), y: parseFloat(y), color: parseInt(color)});
+            }
           } else if (line.startsWith("!pellet:eat:")) {
-            pellets.delete(parseInt(line.slice(12)));
+            // Batched: !pellet:eat:id,id,id,...
+            const ids = line.slice(12).split(",");
+            for (const id of ids) pellets.delete(parseInt(id));
           } else if (line.startsWith("!name:")) {
             const parts = line.slice(6).split(":");
             nameCache.set(parseInt(parts[0]), parts.slice(1).join(":"));
@@ -1219,7 +1225,8 @@
               tickUs: parseInt(p[0]), players: parseInt(p[1]),
               budgetPct: parseInt(p[2]) / 100, memKb: parseInt(p[3]),
               peakUs: parseInt(p[4]), cells: parseInt(p[5]),
-              ejected: parseInt(p[6]), clients: parseInt(p[7])
+              ejected: parseInt(p[6]), clients: parseInt(p[7]),
+              bots: parseInt(p[8]) || 0
             };
           } else if (line.startsWith("!viruses:")) {
             const data = line.slice(9);
@@ -1324,7 +1331,7 @@
       heldEjected = [];
       killFeed.length = 0;
       recentInputs.length = 0;
-      serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0, clients: 0};
+      serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0, clients: 0, bots: 0};
       camX = MAP_W / 2; camY = MAP_H / 2; zoom = 1.0;
       targetCamX = camX; targetCamY = camY; targetZoom = 1.0;
       targetDirX = 0; targetDirY = 0;

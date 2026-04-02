@@ -95,7 +95,7 @@ const RADIUS_FACTOR: f32 = 5.0;
 const BASE_SPEED: f32 = 6.6;
 const SPEED_EXPONENT: f32 = -0.15;
 
-const PELLET_COUNT: usize = 1000;
+const PELLET_COUNT: usize = 750;
 const PELLET_MASS: f32 = 1.0;
 const PELLET_RADIUS: f32 = 5.0;
 
@@ -144,7 +144,7 @@ const MAX_STREAM_BUFFER: usize = 65536; // 64 KB leftover buffer cap
 const STREAM_MSG_RATE_TICKS: u32 = 4;   // min ticks (200ms) between stream messages per client
 
 // Bots
-const MIN_PLAYERS: usize = 40;
+const MIN_PLAYERS: usize = 75;
 
 const BOT_NAMES: &[&str] = &[
     "Munch", "Blob", "NomNom", "Chomper", "Jelly",
@@ -423,12 +423,19 @@ fn rand_f32() -> f32 {
 
 fn random_pellet() -> Pellet {
     let id = (NEXT_PELLET_ID.fetch_add(1, Ordering::Relaxed) & 0xFFFF) as u16;
-    Pellet {
-        id,
-        x: rand_f32() * MAP_W,
-        y: rand_f32() * MAP_H,
-        color: (rand_f32() * 8.0) as u8,
-    }
+    // Clumped distribution: 15% chance to cluster around a random hotspot, 85% uniform
+    let (x, y) = if rand_f32() < 0.15 {
+        // Pick a cluster center (quantized to ~20 hotspots), then scatter within radius 400
+        let cx = (rand_f32() * 5.0).floor() * (MAP_W / 5.0) + MAP_W / 10.0;
+        let cy = (rand_f32() * 4.0).floor() * (MAP_H / 4.0) + MAP_H / 8.0;
+        let angle = rand_f32() * std::f32::consts::TAU;
+        let dist = rand_f32().sqrt() * 400.0; // sqrt for uniform area distribution within circle
+        ((cx + angle.cos() * dist).clamp(0.0, MAP_W),
+         (cy + angle.sin() * dist).clamp(0.0, MAP_H))
+    } else {
+        (rand_f32() * MAP_W, rand_f32() * MAP_H)
+    };
+    Pellet { id, x, y, color: (rand_f32() * 8.0) as u8 }
 }
 
 fn random_virus() -> Virus {
@@ -965,18 +972,30 @@ fn tick_room(room: &Room) {
     }
     eaten_pellet_ids.sort_unstable();
     eaten_pellet_ids.dedup();
-    for &id in &eaten_pellet_ids {
-        let _ = room.event_tx.send((u64::MAX, format!("!pellet:eat:{id}")));
+    if !eaten_pellet_ids.is_empty() {
+        let mut msg = String::from("!pellet:eat:");
+        for (i, &id) in eaten_pellet_ids.iter().enumerate() {
+            if i > 0 { msg.push(','); }
+            msg.push_str(&id.to_string());
+        }
+        let _ = room.event_tx.send((u64::MAX, msg));
     }
     pellets.retain(|p| !eaten_pellet_ids.contains(&p.id));
 
-    // 6. Ejected mass consumption
+    // 6. Ejected mass consumption (spatial-indexed)
+    let mut ejected_grid = PelletGrid::new(); // reuse PelletGrid type for ejected mass
+    for (ei, ej) in ejected.iter().enumerate() {
+        if ej.boost_ticks == 0 { // only index stationary ejected mass
+            ejected_grid.insert(ej.x, ej.y, ei);
+        }
+    }
     let mut eaten_ejected: Vec<usize> = Vec::new();
     for player in players.values_mut() {
         for cell in &mut player.cells {
             let r = cell.radius();
-            for (ei, ej) in ejected.iter().enumerate() {
-                if ej.boost_ticks > 0 { continue; }
+            for &ei in ejected_grid.nearby(cell.x, cell.y) {
+                if ei >= ejected.len() { continue; }
+                let ej = &ejected[ei];
                 let er = mass_to_radius(ej.mass);
                 let dx = cell.x - ej.x;
                 let dy = cell.y - ej.y;
@@ -1110,16 +1129,20 @@ fn tick_room(room: &Room) {
         }
     }
 
-    // 10. Respawn pellets (every 5 ticks, offset from decay)
-    if tick % 5 == 2 {
-        while pellets.len() < PELLET_COUNT {
+    // 10. Respawn pellets (every 5 ticks, offset from decay, scaled to player count)
+    let human_count = players.values().filter(|p| !p.is_bot && p.death_tick == 0).count();
+    let target_pellets = PELLET_COUNT + 75 * human_count;
+    if tick % 5 == 2 && pellets.len() < target_pellets {
+        let mut msg = String::from("!pellet:spawn:");
+        let mut first = true;
+        while pellets.len() < target_pellets {
             let p = random_pellet();
-            let _ = room.event_tx.send((u64::MAX, format!(
-                "!pellet:spawn:{}:{}:{}:{}",
-                p.id, p.x as i32, p.y as i32, p.color
-            )));
+            if !first { msg.push(';'); }
+            msg.push_str(&format!("{}:{}:{}:{}", p.id, p.x as i32, p.y as i32, p.color));
             pellets.push(p);
+            first = false;
         }
+        let _ = room.event_tx.send((u64::MAX, msg));
     }
 
     // 11. Respawn viruses (every 10 ticks)
@@ -1329,10 +1352,11 @@ fn tick_room(room: &Room) {
             let clients = room.clients.lock().unwrap();
             clients.iter().filter(|(cid, _)| players.get(cid).map_or(false, |p| !p.is_bot)).count() as u16
         };
+        let bot_count = players.values().filter(|p| p.is_bot && p.death_tick == 0).count() as u16;
         let _ = room.event_tx.send((u64::MAX, format!(
-            "!stats:{}:{}:{}:{}:{}:{}:{}:{}",
+            "!stats:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             tick_us, players.len(), budget_bps, process_rss_kb(), peak_us,
-            total_cells, ejected_count, client_count
+            total_cells, ejected_count, client_count, bot_count
         )));
     }
 
@@ -1395,8 +1419,8 @@ fn tick_room(room: &Room) {
         };
         let view_r_sq = view_r * view_r;
 
-        // Collect and sort visible cells by priority: own cells first, then by distance
-        let mut visible_cells: Vec<(u16, u16, f32, f32, f32, u8, f32)> = Vec::new();
+        // Collect and sort visible cells by priority: own cells first, then by threat level (radius/distance)
+        let mut visible_cells: Vec<(u16, u16, f32, f32, f32, u8, f32)> = Vec::new(); // + dist_sq
         for (&pid, sp) in snap_players.iter() {
             for cell in &sp.cells {
                 let dx = cell.x - cam_x;
@@ -1412,7 +1436,11 @@ fn tick_room(room: &Room) {
             let a_own = a.0 == client_id_u16;
             let b_own = b.0 == client_id_u16;
             if a_own != b_own { return b_own.cmp(&a_own); }
-            a.6.partial_cmp(&b.6).unwrap()
+            // Sort by threat level: radius/distance (descending). Large nearby cells first.
+            // Compare a_r^2 * b_d vs b_r^2 * a_d to avoid sqrt.
+            let a_threat = (a.4 * a.4) as f64 * b.6 as f64;
+            let b_threat = (b.4 * b.4) as f64 * a.6 as f64;
+            b_threat.partial_cmp(&a_threat).unwrap()
         });
 
         // Collect visible ejected mass (sorted by distance, only on even ticks)
