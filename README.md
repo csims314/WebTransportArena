@@ -29,7 +29,7 @@ cargo run
   - **Coward** -- survival-focused edge-hugger, rarely engages
 - Bots spawn at varied sizes (mass 10--500) for a more natural-feeling lobby
 - Random spawn positions across the 5000x5000 map
-- Death spectating -- camera follows your killer for 3 seconds before the death screen appears
+- Death spectating -- camera follows your killer for 10 seconds before the death screen appears
 
 **Networking**
 - Authoritative server at 20 Hz tick rate
@@ -128,7 +128,7 @@ Debug dashboard at /debug              Tick profiling ring buffer (1200 samples)
   entity count graphs                    memory + player tracking
 ```
 
-The server is a single Rust binary (`src/main.rs`, ~1900 lines) with the client (`index.html`, ~1200 lines) embedded at compile time via `include_str!`. No build step for the client. See `CLAUDE.md` for the full protocol specification and deployment details.
+The server is a single Rust binary (`src/main.rs`, ~2000 lines) with the client (`index.html`, ~1350 lines) embedded at compile time via `include_str!`. No build step for the client. See `CLAUDE.md` for the full protocol specification and deployment details.
 
 ## Configuration
 
