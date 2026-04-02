@@ -11,6 +11,10 @@ use wtransport::{Endpoint, Identity, ServerConfig};
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+// --- Bandwidth tracking ---
+static BYTES_SENT: AtomicU64 = AtomicU64::new(0);
+static BYTES_RECV: AtomicU64 = AtomicU64::new(0);
+
 // --- Tick profiling ring buffer ---
 const TICK_LOG_CAP: usize = 1200; // 60 seconds at 20Hz
 
@@ -22,6 +26,8 @@ struct TickSample {
     ejected: u16,
     mem_kb: u32,
     wall_ms: u64, // milliseconds since server start
+    bytes_sent: u64, // cumulative bytes sent at this tick
+    bytes_recv: u64, // cumulative bytes received at this tick
 }
 
 struct TickLog {
@@ -35,9 +41,11 @@ impl TickLog {
     }
     fn push(&self, tick: u32, duration_us: u32, players: u16, cells: u16, ejected: u16, mem_kb: u32) {
         let wall_ms = self.start.elapsed().as_millis() as u64;
+        let bytes_sent = BYTES_SENT.load(Ordering::Relaxed);
+        let bytes_recv = BYTES_RECV.load(Ordering::Relaxed);
         let mut buf = self.samples.lock().unwrap();
         if buf.len() >= TICK_LOG_CAP { let excess = buf.len() - TICK_LOG_CAP + 1; buf.drain(..excess); }
-        buf.push(TickSample { tick, duration_us, players, cells, ejected, mem_kb, wall_ms });
+        buf.push(TickSample { tick, duration_us, players, cells, ejected, mem_kb, wall_ms, bytes_sent, bytes_recv });
     }
     fn to_json(&self) -> String {
         let buf = self.samples.lock().unwrap();
@@ -45,8 +53,9 @@ impl TickLog {
         for (i, s) in buf.iter().enumerate() {
             if i > 0 { out.push(','); }
             out.push_str(&format!(
-                "[{},{},{},{},{},{},{}]",
-                s.tick, s.duration_us, s.players, s.cells, s.ejected, s.mem_kb, s.wall_ms
+                "[{},{},{},{},{},{},{},{},{}]",
+                s.tick, s.duration_us, s.players, s.cells, s.ejected, s.mem_kb, s.wall_ms,
+                s.bytes_sent, s.bytes_recv
             ));
         }
         out.push(']');
@@ -114,15 +123,14 @@ const DECAY_RATE: f32 = 0.0002;
 
 // Snapshot entity type tags
 const ENTITY_END: u8 = 0;
-const ENTITY_PLAYER_CELL: u8 = 1;  // 19 bytes: [u16 owner, u16 cell_id, f32 x, f32 y, f32 radius, u8 color]
-const ENTITY_EJECTED: u8 = 4;      // 13 bytes: [f32 x, f32 y, f32 radius, u8 color]
-const ENTITY_VIRUS: u8 = 5;        // 8 bytes: [f32 x, f32 y]
-const ENTITY_LEADERBOARD: u8 = 6;  // 6 bytes: [u16 id, f32 mass]
+const ENTITY_PLAYER_CELL: u8 = 1;  // 10 bytes: [u16 owner, u16 cell_id, i16 dx, i16 dy, u8 radius_q, u8 color]
+const ENTITY_EJECTED: u8 = 4;      // 6 bytes: [i16 dx, i16 dy, u8 radius_q, u8 color]
 const ENTITY_SELF_STATE: u8 = 7;   // 8 bytes: [u16 id, u32 last_input_seq, u16 cell_count]
-const ENTITY_SERVER_STATS: u8 = 8; // 22 bytes: [u32 tick_us, u16 player_count, u16 budget_bps, u32 mem_kb, u32 peak_tick_us, u16 cell_count, u16 ejected_count, u16 client_count]
+
+const SNAP_MTU_BUDGET: usize = 1150; // hard cap: leave room for QUIC/UDP overhead
 
 const CLIENT_TIMEOUT_TICKS: u32 = 200;
-const SPECTATE_TICKS: u32 = 200; // 10 seconds at 20 tick/s — dead player stays in world during spectate
+const SPECTATE_TICKS: u32 = 100; // 5 seconds at 20 tick/s — dead player stays in world during spectate
 const RECONNECT_GRACE_TICKS: u32 = 600;
 const MAX_DGRAMS_PER_SEC: u32 = 60;
 const MAX_INPUT_REDUNDANCY: usize = 10;
@@ -211,6 +219,16 @@ fn process_rss_kb() -> u32 {
 
 fn mass_to_radius(mass: f32) -> f32 {
     mass.sqrt() * RADIUS_FACTOR
+}
+
+// Quantize position offset to i16 (1/4 game-unit precision, ±8191 range)
+fn quantize_pos(offset: f32) -> i16 {
+    (offset * 4.0).clamp(-32767.0, 32767.0) as i16
+}
+
+// Quantize radius to u8 (0-255 maps to 0-255 game units, clamped)
+fn quantize_radius(r: f32) -> u8 {
+    r.clamp(0.0, 255.0) as u8
 }
 
 fn speed_for_mass(mass: f32) -> f32 {
@@ -1256,154 +1274,123 @@ fn tick_room(room: &Room) {
         bot.prev_actions = action;
     }
 
-    // 14. Build leaderboard (every 5 ticks — sorting is expensive)
-    let leaders: Vec<(u64, f32)> = if tick % 5 == 3 {
+    // 14. Build leaderboard + broadcast via reliable stream (every 5 ticks)
+    if tick % 5 == 3 {
         let mut l: Vec<(u64, f32)> = players.iter()
             .map(|(&id, p)| (id, p.total_mass()))
             .collect();
         l.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         l.truncate(10);
-        l
-    } else {
-        Vec::new()
-    };
+        let mut msg = String::from("!leaders:");
+        for (id, mass) in &l {
+            msg.push_str(&format!("{}:{};", *id as u16, *mass as u32));
+        }
+        let _ = room.event_tx.send((u64::MAX, msg));
+    }
 
-    // 15. Build per-client snapshots (reuse a single buffer to avoid per-client allocation)
+    // Broadcast server stats via reliable stream (every 10 ticks)
+    if tick % 10 == 0 {
+        let tick_us = room.last_tick_us.load(Ordering::Relaxed);
+        let peak_us = room.peak_tick_us.swap(0, Ordering::Relaxed);
+        let budget_bps = ((tick_us as u64 * 10000) / 50000).min(65535) as u16;
+        let total_cells: u16 = players.values().map(|p| p.cells.len() as u16).sum();
+        let ejected_count = ejected.len() as u16;
+        let client_count = {
+            let clients = room.clients.lock().unwrap();
+            clients.iter().filter(|(cid, _)| players.get(cid).map_or(false, |p| !p.is_bot)).count() as u16
+        };
+        let _ = room.event_tx.send((u64::MAX, format!(
+            "!stats:{}:{}:{}:{}:{}:{}:{}:{}",
+            tick_us, players.len(), budget_bps, process_rss_kb(), peak_us,
+            total_cells, ejected_count, client_count
+        )));
+    }
+
+    // Broadcast viruses via reliable stream (every 20 ticks = 1s)
+    if tick % 20 == 5 {
+        let mut msg = String::from("!viruses:");
+        for v in viruses.iter() {
+            msg.push_str(&format!("{}:{};", v.x as i32, v.y as i32));
+        }
+        let _ = room.event_tx.send((u64::MAX, msg));
+    }
+
+    // 15. Build per-client datagram snapshots — quantized positions, priority-culled to MTU budget
     let mut clients = room.clients.lock().unwrap();
-    let client_count = clients.iter().filter(|(cid, _)| players.get(cid).map_or(false, |p| !p.is_bot)).count() as u16;
-    let mut snap_buf: Vec<u8> = Vec::with_capacity(2048);
+    let mut snap_buf: Vec<u8> = Vec::with_capacity(SNAP_MTU_BUDGET);
+    let include_ejected = tick % 2 == 0; // Phase 4: stagger ejected mass to every other tick
 
     for (&client_id, handle) in clients.iter_mut() {
-        // Determine camera: own player (alive or dead-spectating), or fallback
-        let (cam_x, cam_y, zoom, view_r, _is_dead) = if let Some(player) = players.get(&client_id) {
+        // Determine camera position
+        let (cam_x, cam_y, zoom, view_r) = if let Some(player) = players.get(&client_id) {
             if player.death_tick > 0 {
-                // Dead but still in world (spectate period) — follow killer's camera
-                // Use a capped viewport to keep snapshot small enough for QUIC datagrams (~1200 bytes)
                 if let Some(target_id) = player.spectate_target {
                     if let Some(killer) = players.get(&target_id) {
                         let (cx, cy) = killer.center_of_mass();
-                        let z = killer.zoom().max(0.3); // cap zoom-out to limit visible entities
-                        (cx, cy, z, (1200.0 / z).max(600.0).min(800.0), true)
+                        let z = killer.zoom().max(0.3);
+                        (cx, cy, z, (1200.0 / z).max(600.0).min(800.0))
                     } else {
                         let (sx, sy, sz) = player.spectate_cam;
-                        (sx, sy, sz, 800.0, true)
+                        (sx, sy, sz, 800.0)
                     }
                 } else {
                     let (sx, sy, sz) = player.spectate_cam;
-                    (sx, sy, sz, 800.0, true)
+                    (sx, sy, sz, 800.0)
                 }
             } else {
-                // Alive player
                 let (cx, cy) = player.center_of_mass();
-                (cx, cy, player.zoom(), player.viewport_radius(), false)
+                (cx, cy, player.zoom(), player.viewport_radius())
             }
         } else {
-            // Player fully removed (spectate expired) — send one last snapshot
-            (MAP_W / 2.0, MAP_H / 2.0, 0.5, 1200.0, true)
+            (MAP_W / 2.0, MAP_H / 2.0, 0.5, 1200.0)
         };
         let view_r_sq = view_r * view_r;
 
-        // Collect visible cells
-        let mut visible_cells: Vec<(u16, u16, f32, f32, f32, u8)> = Vec::new(); // (owner_id, cell_id, x, y, radius, color)
+        // Collect and sort visible cells by priority: own cells first, then by distance
+        let mut visible_cells: Vec<(u16, u16, f32, f32, f32, u8, f32)> = Vec::new(); // + dist_sq for sorting
         for (&pid, p) in players.iter() {
             for cell in &p.cells {
                 let dx = cell.x - cam_x;
                 let dy = cell.y - cam_y;
-                if dx * dx + dy * dy < view_r_sq {
-                    visible_cells.push((pid as u16, cell.id, cell.x, cell.y, cell.radius(), p.color));
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq < view_r_sq {
+                    visible_cells.push((pid as u16, cell.id, cell.x, cell.y, cell.radius(), p.color, dist_sq));
                 }
             }
         }
+        // Priority sort: own cells first (dist_sq = -1 sentinel), then by distance
+        let client_id_u16 = client_id as u16;
+        visible_cells.sort_by(|a, b| {
+            let a_own = a.0 == client_id_u16;
+            let b_own = b.0 == client_id_u16;
+            if a_own != b_own { return b_own.cmp(&a_own); }
+            a.6.partial_cmp(&b.6).unwrap()
+        });
 
-        // Collect own large cells for occlusion (skip small entities behind them)
-        let own_cells: Vec<(f32, f32, f32)> = if let Some(player) = players.get(&client_id) {
-            player.cells.iter()
-                .filter(|c| c.radius() > 30.0)
-                .map(|c| (c.x, c.y, c.radius()))
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let occluded = |x: f32, y: f32, r: f32| -> bool {
-            own_cells.iter().any(|(cx, cy, cr)| {
-                let dx = x - cx;
-                let dy = y - cy;
-                dx * dx + dy * dy < (cr - r) * (cr - r) && *cr > r * 2.0
-            })
-        };
+        // Collect visible ejected mass (sorted by distance, only on even ticks)
+        let mut visible_ejected: Vec<(f32, f32, f32, u8, f32)> = Vec::new(); // x, y, radius, color, dist_sq
+        if include_ejected {
+            for ej in ejected.iter() {
+                let dx = ej.x - cam_x;
+                let dy = ej.y - cam_y;
+                let dist_sq = dx * dx + dy * dy;
+                if dist_sq < view_r_sq {
+                    visible_ejected.push((ej.x, ej.y, mass_to_radius(ej.mass), ej.color, dist_sq));
+                }
+            }
+            visible_ejected.sort_by(|a, b| a.4.partial_cmp(&b.4).unwrap());
+        }
 
-        // Collect visible ejected mass (skip if occluded by own cell)
-        let visible_ejected: Vec<&EjectedMass> = ejected.iter()
-            .filter(|e| {
-                let dx = e.x - cam_x;
-                let dy = e.y - cam_y;
-                dx * dx + dy * dy < view_r_sq && !occluded(e.x, e.y, mass_to_radius(e.mass))
-            })
-            .collect();
-
-        // Collect visible viruses
-        let visible_viruses: Vec<&Virus> = viruses.iter()
-            .filter(|v| {
-                let dx = v.x - cam_x;
-                let dy = v.y - cam_y;
-                dx * dx + dy * dy < view_r_sq
-            })
-            .collect();
-
-        // Build snapshot into reusable buffer
+        // Build snapshot with hard MTU budget
         snap_buf.clear();
 
-        // Header: [u32 tick] [f32 cam_x] [f32 cam_y] [f32 zoom]
+        // Header: [u32 tick] [f32 cam_x] [f32 cam_y] [f32 zoom]  (16 bytes)
         snap_buf.extend_from_slice(&tick.to_le_bytes());
         snap_buf.extend_from_slice(&cam_x.to_le_bytes());
         snap_buf.extend_from_slice(&cam_y.to_le_bytes());
         snap_buf.extend_from_slice(&zoom.to_le_bytes());
 
-        // Player cells: type 1, 19 bytes each
-        snap_buf.push(ENTITY_PLAYER_CELL);
-        snap_buf.extend_from_slice(&(visible_cells.len() as u16).to_le_bytes());
-        snap_buf.push(19);
-        for (owner, cell_id, x, y, radius, color) in &visible_cells {
-            snap_buf.extend_from_slice(&owner.to_le_bytes());
-            snap_buf.extend_from_slice(&cell_id.to_le_bytes());
-            snap_buf.extend_from_slice(&x.to_le_bytes());
-            snap_buf.extend_from_slice(&y.to_le_bytes());
-            snap_buf.extend_from_slice(&radius.to_le_bytes());
-            snap_buf.push(*color);
-        }
-
-        // Ejected mass: type 4, 13 bytes each
-        snap_buf.push(ENTITY_EJECTED);
-        snap_buf.extend_from_slice(&(visible_ejected.len() as u16).to_le_bytes());
-        snap_buf.push(13);
-        for ej in &visible_ejected {
-            snap_buf.extend_from_slice(&ej.x.to_le_bytes());
-            snap_buf.extend_from_slice(&ej.y.to_le_bytes());
-            snap_buf.extend_from_slice(&mass_to_radius(ej.mass).to_le_bytes());
-            snap_buf.push(ej.color);
-        }
-
-        // Viruses: type 5, 8 bytes each
-        snap_buf.push(ENTITY_VIRUS);
-        snap_buf.extend_from_slice(&(visible_viruses.len() as u16).to_le_bytes());
-        snap_buf.push(8);
-        for v in &visible_viruses {
-            snap_buf.extend_from_slice(&v.x.to_le_bytes());
-            snap_buf.extend_from_slice(&v.y.to_le_bytes());
-        }
-
-        // Leaderboard: type 6, 6 bytes each (only included when computed)
-        if !leaders.is_empty() {
-            snap_buf.push(ENTITY_LEADERBOARD);
-            snap_buf.extend_from_slice(&(leaders.len() as u16).to_le_bytes());
-            snap_buf.push(6);
-            for (id, mass) in &leaders {
-                snap_buf.extend_from_slice(&(*id as u16).to_le_bytes());
-                snap_buf.extend_from_slice(&mass.to_le_bytes());
-            }
-        }
-
-        // Self-state: type 7, 8 bytes
+        // Self-state: type 7, 8 bytes (always included — critical for reconciliation)
         snap_buf.push(ENTITY_SELF_STATE);
         snap_buf.extend_from_slice(&1u16.to_le_bytes());
         snap_buf.push(8);
@@ -1411,29 +1398,49 @@ fn tick_room(room: &Room) {
         let (input_seq, cell_count) = if let Some(player) = players.get(&client_id) {
             (player.last_input_seq, player.cells.len() as u16)
         } else {
-            (0u32, 0u16) // dead — 0 cells signals death to the client
+            (0u32, 0u16)
         };
         snap_buf.extend_from_slice(&input_seq.to_le_bytes());
         snap_buf.extend_from_slice(&cell_count.to_le_bytes());
 
-        // Server stats: type 8, 20 bytes (every 10 ticks)
-        if tick % 10 == 0 {
-            let tick_us = room.last_tick_us.load(Ordering::Relaxed);
-            let peak_us = room.peak_tick_us.swap(0, Ordering::Relaxed);
-            let budget_bps = ((tick_us as u64 * 10000) / 50000).min(65535) as u16;
-            let total_cells: u16 = players.values().map(|p| p.cells.len() as u16).sum();
-            let ejected_count = ejected.len() as u16;
-            snap_buf.push(ENTITY_SERVER_STATS);
-            snap_buf.extend_from_slice(&1u16.to_le_bytes());
-            snap_buf.push(22);
-            snap_buf.extend_from_slice(&tick_us.to_le_bytes());
-            snap_buf.extend_from_slice(&(players.len() as u16).to_le_bytes());
-            snap_buf.extend_from_slice(&budget_bps.to_le_bytes());
-            snap_buf.extend_from_slice(&process_rss_kb().to_le_bytes());
-            snap_buf.extend_from_slice(&peak_us.to_le_bytes());
-            snap_buf.extend_from_slice(&total_cells.to_le_bytes());
-            snap_buf.extend_from_slice(&ejected_count.to_le_bytes());
-            snap_buf.extend_from_slice(&client_count.to_le_bytes());
+        // Player cells: quantized, 10 bytes each, priority-culled
+        // Reserve space for section header (4 bytes) + END (1 byte)
+        let cell_section_start = snap_buf.len();
+        snap_buf.push(ENTITY_PLAYER_CELL);
+        snap_buf.extend_from_slice(&0u16.to_le_bytes()); // placeholder count
+        snap_buf.push(10); // bytes per entity
+        let mut cell_count_written: u16 = 0;
+        for (owner, cell_id, x, y, radius, color, _) in &visible_cells {
+            if snap_buf.len() + 10 + 1 > SNAP_MTU_BUDGET { break; } // +1 for END tag
+            snap_buf.extend_from_slice(&owner.to_le_bytes());
+            snap_buf.extend_from_slice(&cell_id.to_le_bytes());
+            snap_buf.extend_from_slice(&quantize_pos(x - cam_x).to_le_bytes());
+            snap_buf.extend_from_slice(&quantize_pos(y - cam_y).to_le_bytes());
+            snap_buf.push(quantize_radius(*radius));
+            snap_buf.push(*color);
+            cell_count_written += 1;
+        }
+        // Patch cell count
+        snap_buf[cell_section_start + 1..cell_section_start + 3]
+            .copy_from_slice(&cell_count_written.to_le_bytes());
+
+        // Ejected mass: quantized, 6 bytes each, priority-culled (only even ticks)
+        if include_ejected && !visible_ejected.is_empty() {
+            let ej_section_start = snap_buf.len();
+            snap_buf.push(ENTITY_EJECTED);
+            snap_buf.extend_from_slice(&0u16.to_le_bytes()); // placeholder
+            snap_buf.push(6);
+            let mut ej_count: u16 = 0;
+            for (x, y, radius, color, _) in &visible_ejected {
+                if snap_buf.len() + 6 + 1 > SNAP_MTU_BUDGET { break; }
+                snap_buf.extend_from_slice(&quantize_pos(x - cam_x).to_le_bytes());
+                snap_buf.extend_from_slice(&quantize_pos(y - cam_y).to_le_bytes());
+                snap_buf.push(quantize_radius(*radius));
+                snap_buf.push(*color);
+                ej_count += 1;
+            }
+            snap_buf[ej_section_start + 1..ej_section_start + 3]
+                .copy_from_slice(&ej_count.to_le_bytes());
         }
 
         snap_buf.push(ENTITY_END);
@@ -1465,13 +1472,17 @@ h2{margin:16px 0 4px;font-size:14px;color:#aaa}
 <canvas id="tickChart" width="1100" height="200"></canvas>
 <h2>Entity Counts</h2>
 <canvas id="entityChart" width="1100" height="150"></canvas>
+<h2>Bandwidth (KB/s)</h2>
+<canvas id="bwChart" width="1100" height="150"></canvas>
 <h2>Recent Spikes</h2>
 <div id="spikes" style="max-height:300px;overflow-y:auto"></div>
 <script>
 const tickCanvas = document.getElementById("tickChart");
 const entityCanvas = document.getElementById("entityChart");
+const bwCanvas = document.getElementById("bwChart");
 const tCtx = tickCanvas.getContext("2d");
 const eCtx = entityCanvas.getContext("2d");
+const bCtx = bwCanvas.getContext("2d");
 let data = [];
 
 async function fetchData() {
@@ -1485,12 +1496,22 @@ async function fetchData() {
 function render() {
   if (!data.length) return;
   const spikeMs = parseFloat(document.getElementById("spikeMs").value) || 5;
-  // data format: [tick, duration_us, players, cells, ejected, mem_kb, wall_ms]
+  // data format: [tick, duration_us, players, cells, ejected, mem_kb, wall_ms, bytes_sent, bytes_recv]
   const n = data.length;
   const last = data[n-1];
   const avgUs = data.slice(-100).reduce((s,d) => s + d[1], 0) / Math.min(n, 100);
   const maxUs = data.slice(-600).reduce((m,d) => Math.max(m, d[1]), 0);
   const spikes = data.filter(d => d[1] > spikeMs * 1000);
+
+  // Bandwidth totals
+  const totalSent = last[7] || 0, totalRecv = last[8] || 0, totalBw = totalSent + totalRecv;
+  const uptimeSec = (last[6] || 1) / 1000;
+  function fmtBytes(b) {
+    if (b >= 1073741824) return (b/1073741824).toFixed(2) + " GB";
+    if (b >= 1048576) return (b/1048576).toFixed(1) + " MB";
+    if (b >= 1024) return (b/1024).toFixed(1) + " KB";
+    return b + " B";
+  }
 
   // Stats bar
   document.getElementById("stats").innerHTML = [
@@ -1502,6 +1523,8 @@ function render() {
     `<span class="stat">Memory: <b>${last[5] > 1024 ? (last[5]/1024).toFixed(1)+"MB" : last[5]+"KB"}</b></span>`,
     `<span class="stat">Spikes >${spikeMs}ms: <b class="${spikes.length?"spike":""}">${spikes.length}</b></span>`,
     `<span class="stat">Uptime: <b>${(last[6]/1000).toFixed(0)}s</b></span>`,
+    `<span class="stat">BW total: <b>${fmtBytes(totalBw)}</b> (${fmtBytes(totalSent)} out / ${fmtBytes(totalRecv)} in)</span>`,
+    `<span class="stat">BW avg: <b>${fmtBytes(totalBw/uptimeSec)}/s</b></span>`,
   ].join("");
 
   // Tick duration chart
@@ -1541,6 +1564,48 @@ function render() {
   eCtx.font = "11px monospace"; eCtx.textAlign = "left";
   eCtx.fillStyle = "#4f4"; eCtx.fillText("— Cells", pad+gw-120, 22);
   eCtx.fillStyle = "#f80"; eCtx.fillText("— Ejected", pad+gw-50, 22);
+
+  // Bandwidth chart — compute KB/s rate from cumulative byte counters
+  const bw = bwCanvas.width, bh = bwCanvas.height;
+  bCtx.clearRect(0, 0, bw, bh);
+  const bpad = 40, bgw = bw - bpad*2, bgh = bh - 30;
+  // Compute per-sample rates (KB/s) from cumulative values
+  const sentRate = [], recvRate = [];
+  for (let i = 1; i < n; i++) {
+    const dtMs = data[i][6] - data[i-1][6];
+    if (dtMs <= 0) { sentRate.push(0); recvRate.push(0); continue; }
+    sentRate.push(((data[i][7] - data[i-1][7]) / 1024) / (dtMs / 1000));
+    recvRate.push(((data[i][8] - data[i-1][8]) / 1024) / (dtMs / 1000));
+  }
+  if (sentRate.length === 0) { sentRate.push(0); recvRate.push(0); }
+  const maxBw = Math.max(10, ...sentRate, ...recvRate);
+  // Grid
+  bCtx.strokeStyle = "#333"; bCtx.lineWidth = 1;
+  for (let y = 0; y <= 4; y++) {
+    const yy = 10 + bgh - (y/4)*bgh;
+    bCtx.beginPath(); bCtx.moveTo(bpad, yy); bCtx.lineTo(bpad+bgw, yy); bCtx.stroke();
+    bCtx.fillStyle = "#666"; bCtx.textAlign = "right"; bCtx.font = "10px monospace";
+    bCtx.fillText((maxBw*y/4).toFixed(1)+"KB/s", bpad-4, yy+3);
+  }
+  const bstep = Math.max(1, Math.floor(sentRate.length / bgw));
+  // Sent line (out)
+  bCtx.strokeStyle = "#4af"; bCtx.lineWidth = 1.5; bCtx.beginPath();
+  for (let i = 0; i < sentRate.length; i += bstep) {
+    const x = bpad + (i/sentRate.length)*bgw, y = 10 + bgh - (sentRate[i]/maxBw)*bgh;
+    i === 0 ? bCtx.moveTo(x, y) : bCtx.lineTo(x, y);
+  }
+  bCtx.stroke();
+  // Recv line (in)
+  bCtx.strokeStyle = "#fa0"; bCtx.beginPath();
+  for (let i = 0; i < recvRate.length; i += bstep) {
+    const x = bpad + (i/recvRate.length)*bgw, y = 10 + bgh - (recvRate[i]/maxBw)*bgh;
+    i === 0 ? bCtx.moveTo(x, y) : bCtx.lineTo(x, y);
+  }
+  bCtx.stroke();
+  // Legend
+  bCtx.font = "11px monospace"; bCtx.textAlign = "left";
+  bCtx.fillStyle = "#4af"; bCtx.fillText("— Sent", bpad+bgw-120, 22);
+  bCtx.fillStyle = "#fa0"; bCtx.fillText("— Received", bpad+bgw-50, 22);
 
   // Spikes list
   const recentSpikes = spikes.slice(-50).reverse();
@@ -1744,6 +1809,7 @@ async fn handle_client(
     let room_name = loop {
         match recv.read(&mut buf).await? {
             Some(n) => {
+                BYTES_RECV.fetch_add(n as u64, Ordering::Relaxed);
                 leftover.push_str(&String::from_utf8_lossy(&buf[..n]));
                 if leftover.len() > MAX_STREAM_BUFFER { return Ok(()); } // reject oversized
                 if let Some(pos) = leftover.find('\n') {
@@ -1849,6 +1915,7 @@ async fn handle_client(
         (id, room, player_name, format!("!id:{id}:{token}\n"), my_generation)
     };
 
+    BYTES_SENT.fetch_add(reply.len() as u64, Ordering::Relaxed);
     send.write_all(reply.as_bytes()).await?;
 
     // Send initial pellet data
@@ -1861,6 +1928,7 @@ async fn handle_client(
         s.push('\n');
         s
     };
+    BYTES_SENT.fetch_add(pellet_data.len() as u64, Ordering::Relaxed);
     send.write_all(pellet_data.as_bytes()).await?;
 
     // Send name announcements for all current players
@@ -1871,6 +1939,7 @@ async fn handle_client(
             .collect::<Vec<_>>()
     };
     for msg in &name_msgs {
+        BYTES_SENT.fetch_add(msg.len() as u64, Ordering::Relaxed);
         send.write_all(msg.as_bytes()).await?;
     }
     // Broadcast our name to others
@@ -1884,7 +1953,9 @@ async fn handle_client(
         loop {
             match event_rx.recv().await {
                 Ok((sid, msg)) if sid != id => {
-                    if send.write_all(format!("{msg}\n").as_bytes()).await.is_err() { break; }
+                    let bytes = format!("{msg}\n");
+                    BYTES_SENT.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    if send.write_all(bytes.as_bytes()).await.is_err() { break; }
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
                 _ => {}
@@ -1899,6 +1970,7 @@ async fn handle_client(
         loop {
             match conn_r.receive_datagram().await {
                 Ok(dgram) => {
+                    BYTES_RECV.fetch_add(dgram.len() as u64, Ordering::Relaxed);
                     if dgram.len() < 9 { continue; }
                     let latest_seq = u32::from_le_bytes([dgram[0], dgram[1], dgram[2], dgram[3]]);
                     let count = (dgram[4] as usize).min(MAX_INPUT_REDUNDANCY);
@@ -1950,6 +2022,7 @@ async fn handle_client(
             if rx.changed().await.is_err() { break; }
             let data = rx.borrow_and_update().clone();
             if !data.is_empty() {
+                BYTES_SENT.fetch_add(data.len() as u64, Ordering::Relaxed);
                 let _ = conn_w.send_datagram(&data);
             }
         }
@@ -1962,6 +2035,7 @@ async fn handle_client(
     loop {
         match recv.read(&mut buf).await? {
             Some(n) => {
+                BYTES_RECV.fetch_add(n as u64, Ordering::Relaxed);
                 leftover.push_str(&String::from_utf8_lossy(&buf[..n]));
                 // Cap leftover buffer to prevent memory exhaustion
                 if leftover.len() > MAX_STREAM_BUFFER {

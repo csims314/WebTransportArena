@@ -123,8 +123,8 @@
       "#00ffff","#0077ff","#ff00ff","#ff0077"
     ];
 
-    // Entity type tags (must match server)
-    const E_END = 0, E_CELL = 1, E_EJECTED = 4, E_VIRUS = 5, E_LEADER = 6, E_SELF = 7, E_STATS = 8;
+    // Entity type tags (must match server — viruses, leaderboard, stats moved to reliable stream)
+    const E_END = 0, E_CELL = 1, E_EJECTED = 4, E_SELF = 7;
 
     // --- Theme ---
     let darkMode = localStorage.getItem("darkMode") === "true";
@@ -143,7 +143,7 @@
     let myId = null, myName = "", sessionToken = null, currentRoom = "default";
     let mainGeneration = 0, connectTime = 0;
     let alive = true, peakMass = 0, lastMass = 0, deathTime = 0;
-    const SPECTATE_DURATION = 10000; // ms to spectate killer before death screen
+    const SPECTATE_DURATION = 5000; // ms to spectate killer before death screen
     let camX = MAP_W / 2, camY = MAP_H / 2, zoom = 1.0;
     let targetCamX = camX, targetCamY = camY, targetZoom = 1.0;
     let targetDirX = 0, targetDirY = 0;
@@ -164,11 +164,14 @@
     let interpDelay = 100, clockOffset = null;
     let lastProcessedTick = 0, packetCount = 0, lostPackets = 0;
 
-    // Leaderboard (from snapshot)
+    // Leaderboard (from reliable stream)
     let leaderboard = []; // [{id, mass}]
 
-    // Server stats
+    // Server stats (from reliable stream)
     let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0, clients: 0};
+
+    // Viruses (from reliable stream, updated every ~1s)
+    let reliableViruses = []; // [{x, y}]
 
     // Kill feed
     const killFeed = []; // [{text, color, time}]
@@ -422,7 +425,7 @@
       }, TICK_MS);
     }
 
-    // --- Snapshot parser ---
+    // --- Snapshot parser (quantized positions, reduced entity set) ---
     function parseSnapshot(raw) {
       const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
       let off = 0;
@@ -431,8 +434,8 @@
       const sCamY = view.getFloat32(off, true); off += 4;
       const sZoom = view.getFloat32(off, true); off += 4;
 
-      const cells = [], ejected = [], viruses = [];
-      let leaders = [], self_state = null;
+      const cells = [], ejected = [];
+      let self_state = null;
 
       while (off < raw.byteLength) {
         const etype = view.getUint8(off); off += 1;
@@ -441,56 +444,35 @@
         const perEntity = view.getUint8(off); off += 1;
 
         if (etype === E_CELL) {
+          // 10 bytes: [u16 owner, u16 cell_id, i16 dx, i16 dy, u8 radius_q, u8 color]
           for (let i = 0; i < count; i++) {
             const owner = view.getUint16(off, true); off += 2;
             const cellId = view.getUint16(off, true); off += 2;
-            const x = view.getFloat32(off, true); off += 4;
-            const y = view.getFloat32(off, true); off += 4;
-            const radius = view.getFloat32(off, true); off += 4;
+            const dx = view.getInt16(off, true); off += 2;
+            const dy = view.getInt16(off, true); off += 2;
+            const radius = view.getUint8(off); off += 1;
             const color = view.getUint8(off); off += 1;
-            cells.push({owner, cellId, x, y, radius, color});
+            cells.push({owner, cellId, x: sCamX + dx / 4, y: sCamY + dy / 4, radius, color});
           }
         } else if (etype === E_EJECTED) {
+          // 6 bytes: [i16 dx, i16 dy, u8 radius_q, u8 color]
           for (let i = 0; i < count; i++) {
-            const x = view.getFloat32(off, true); off += 4;
-            const y = view.getFloat32(off, true); off += 4;
-            const radius = view.getFloat32(off, true); off += 4;
+            const dx = view.getInt16(off, true); off += 2;
+            const dy = view.getInt16(off, true); off += 2;
+            const radius = view.getUint8(off); off += 1;
             const color = view.getUint8(off); off += 1;
-            ejected.push({x, y, radius, color});
-          }
-        } else if (etype === E_VIRUS) {
-          for (let i = 0; i < count; i++) {
-            const x = view.getFloat32(off, true); off += 4;
-            const y = view.getFloat32(off, true); off += 4;
-            viruses.push({x, y});
-          }
-        } else if (etype === E_LEADER) {
-          leaders = [];
-          for (let i = 0; i < count; i++) {
-            const id = view.getUint16(off, true); off += 2;
-            const mass = view.getFloat32(off, true); off += 4;
-            leaders.push({id, mass});
+            ejected.push({x: sCamX + dx / 4, y: sCamY + dy / 4, radius, color});
           }
         } else if (etype === E_SELF) {
           const pid = view.getUint16(off, true); off += 2;
           const lastInputSeq = view.getUint32(off, true); off += 4;
           const cellCount = view.getUint16(off, true); off += 2;
           self_state = {id: pid, lastInputSeq, cellCount};
-        } else if (etype === E_STATS) {
-          const tickUs = view.getUint32(off, true); off += 4;
-          const playerCount = view.getUint16(off, true); off += 2;
-          const budgetBps = view.getUint16(off, true); off += 2; // basis points (0.01%)
-          const memKb = view.getUint32(off, true); off += 4;
-          const peakUs = view.getUint32(off, true); off += 4;
-          const cellCount = view.getUint16(off, true); off += 2;
-          const ejectedCount = view.getUint16(off, true); off += 2;
-          const clientCount = off + 2 <= raw.byteLength ? view.getUint16(off, true) : 0; off += 2;
-          serverStats = {tickUs, players: playerCount, budgetPct: budgetBps / 100, memKb, peakUs, cells: cellCount, ejected: ejectedCount, clients: clientCount};
         } else {
           off += count * perEntity; // skip unknown
         }
       }
-      return {tick, camX: sCamX, camY: sCamY, zoom: sZoom, cells, ejected, viruses, leaders, self_state};
+      return {tick, camX: sCamX, camY: sCamY, zoom: sZoom, cells, ejected, self_state};
     }
 
     let _snapCount = 0, _lastDeathSnapLog = 0;
@@ -547,9 +529,6 @@
       targetCamX = snap.camX;
       targetCamY = snap.camY;
       targetZoom = snap.zoom;
-
-      // Update leaderboard
-      if (snap.leaders.length > 0) leaderboard = snap.leaders;
 
       // Self-state reconciliation (skip until we know our ID)
       if (snap.self_state && myId !== null) {
@@ -990,10 +969,9 @@
       ctx.scale(zoom, zoom);
       ctx.translate(-Math.round(camX * zoom) / zoom, -Math.round(camY * zoom) / zoom);
 
-      // Latest snapshot for ejected mass and viruses
+      // Ejected mass from latest snapshot (staggered: only sent every other tick, hold last)
       const latest = interpBuffer.length > 0 ? interpBuffer[interpBuffer.length - 1] : null;
-      if (latest) {
-        // Ejected mass (from latest snapshot, no interpolation needed — they move fast)
+      if (latest && latest.ejected.length > 0) {
         for (const ej of latest.ejected) {
           ctx.globalAlpha = 0.8;
           ctx.beginPath();
@@ -1002,11 +980,11 @@
           ctx.fill();
           ctx.globalAlpha = 1.0;
         }
+      }
 
-        // Viruses
-        for (const v of latest.viruses) {
-          drawVirus(v.x, v.y);
-        }
+      // Viruses (from reliable stream, updated ~1s)
+      for (const v of reliableViruses) {
+        drawVirus(v.x, v.y);
       }
 
       // Other players' cells — frame-rate-independent exponential smoothing
@@ -1223,6 +1201,26 @@
             const name = line.slice(13);
             killFeed.push({text: `${name} left`, color: "#888", time: performance.now()});
             while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
+          } else if (line.startsWith("!leaders:")) {
+            const data = line.slice(9);
+            leaderboard = data.split(";").filter(s => s.length > 0).map(e => {
+              const [id, mass] = e.split(":");
+              return {id: parseInt(id), mass: parseInt(mass)};
+            });
+          } else if (line.startsWith("!stats:")) {
+            const p = line.slice(7).split(":");
+            serverStats = {
+              tickUs: parseInt(p[0]), players: parseInt(p[1]),
+              budgetPct: parseInt(p[2]) / 100, memKb: parseInt(p[3]),
+              peakUs: parseInt(p[4]), cells: parseInt(p[5]),
+              ejected: parseInt(p[6]), clients: parseInt(p[7])
+            };
+          } else if (line.startsWith("!viruses:")) {
+            const data = line.slice(9);
+            reliableViruses = data.split(";").filter(s => s.length > 0).map(e => {
+              const [x, y] = e.split(":");
+              return {x: parseInt(x), y: parseInt(y)};
+            });
           } else if (line.startsWith("!dead:")) {
             // Reliable death notification (backup for when datagrams fail)
             const deadId = parseInt(line.slice(6), 10);
@@ -1316,6 +1314,7 @@
       pellets.clear();
       nameCache.clear();
       leaderboard = [];
+      reliableViruses = [];
       killFeed.length = 0;
       recentInputs.length = 0;
       serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0, clients: 0};
