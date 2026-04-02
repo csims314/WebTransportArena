@@ -140,9 +140,10 @@
     applyTheme();
 
     // --- State ---
-    let myId = null, myName = "", sessionToken = null;
+    let myId = null, myName = "", sessionToken = null, currentRoom = "default";
+    let mainGeneration = 0, connectTime = 0;
     let alive = true, peakMass = 0, lastMass = 0, deathTime = 0;
-    const SPECTATE_DURATION = 3000; // ms to spectate killer before death screen
+    const SPECTATE_DURATION = 10000; // ms to spectate killer before death screen
     let camX = MAP_W / 2, camY = MAP_H / 2, zoom = 1.0;
     let targetCamX = camX, targetCamY = camY, targetZoom = 1.0;
     let targetDirX = 0, targetDirY = 0;
@@ -167,7 +168,7 @@
     let leaderboard = []; // [{id, mass}]
 
     // Server stats
-    let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0};
+    let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0, clients: 0};
 
     // Kill feed
     const killFeed = []; // [{text, color, time}]
@@ -330,8 +331,8 @@
 
     canvas.addEventListener("click", (e) => {
       // Debug dashboard link in HUD
-      const hx = 10, hy = canvas.height - 144;
-      if (e.clientX >= hx && e.clientX <= hx + 190 && e.clientY >= hy + 94 && e.clientY <= hy + 112) {
+      const hx = 10, hy = canvas.height - 146;
+      if (e.clientX >= hx && e.clientX <= hx + 190 && e.clientY >= hy + 108 && e.clientY <= hy + 126) {
         window.open("/debug", "_blank");
       }
     });
@@ -483,7 +484,8 @@
           const peakUs = view.getUint32(off, true); off += 4;
           const cellCount = view.getUint16(off, true); off += 2;
           const ejectedCount = view.getUint16(off, true); off += 2;
-          serverStats = {tickUs, players: playerCount, budgetPct: budgetBps / 100, memKb, peakUs, cells: cellCount, ejected: ejectedCount};
+          const clientCount = off + 2 <= raw.byteLength ? view.getUint16(off, true) : 0; off += 2;
+          serverStats = {tickUs, players: playerCount, budgetPct: budgetBps / 100, memKb, peakUs, cells: cellCount, ejected: ejectedCount, clients: clientCount};
         } else {
           off += count * perEntity; // skip unknown
         }
@@ -491,9 +493,16 @@
       return {tick, camX: sCamX, camY: sCamY, zoom: sZoom, cells, ejected, viruses, leaders, self_state};
     }
 
+    let _snapCount = 0, _lastDeathSnapLog = 0;
     function onSnapshot(raw) {
       const snap = parseSnapshot(raw);
       const now = performance.now();
+      _snapCount++;
+      // Log EVERY snapshot arrival when dead (before any filtering)
+      if (!alive && now - _lastDeathSnapLog > 1000) {
+        console.log(`[DG-ALIVE?] snap arrived: alive=${alive} tick=${snap.tick} lastProcessed=${lastProcessedTick} rawLen=${raw.byteLength} cells=${snap.cells.length}`);
+        _lastDeathSnapLog = now;
+      }
 
       if (snap.tick <= lastProcessedTick) return;
       hideStatus();
@@ -521,6 +530,11 @@
         }
       }
 
+      // Periodic snapshot heartbeat (every 100 snapshots)
+      if (_snapCount % 100 === 0) {
+        console.log(`[SNAP] #${_snapCount} tick=${snap.tick} alive=${alive} myId=${myId} cells=${snap.cells.length} selfState=${snap.self_state ? `cc=${snap.self_state.cellCount}` : 'null'}`);
+      }
+
       // Track packet loss from tick gaps
       if (lastProcessedTick > 0 && snap.tick > lastProcessedTick + 1) {
         lostPackets += snap.tick - lastProcessedTick - 1;
@@ -541,6 +555,10 @@
       if (snap.self_state && myId !== null) {
         selfState = snap.self_state;
         const serverCells = snap.cells.filter(c => c.owner === myId);
+        // Log state transitions and gaps
+        if (serverCells.length === 0 && snap.self_state.cellCount > 0) {
+          console.warn(`[SNAP] GAP: serverCells=0 but cellCount=${snap.self_state.cellCount} myId=${myId} tick=${snap.tick} totalCells=${snap.cells.length}`);
+        }
         if (serverCells.length > 0) {
           alive = true;
           deathTime = 0;
@@ -580,6 +598,7 @@
         } else if (snap.self_state.cellCount === 0) {
           // Dead — server still sends snapshots (spectating killer)
           if (alive) {
+            console.log(`[DEATH] Detected via snapshot: tick=${snap.tick} myId=${myId}`);
             alive = false;
             for (const c of myCells) { wobblePhases.delete(c.cellId); }
             myCells = [];
@@ -884,7 +903,7 @@
       const x = 10, y = canvas.height - 144;
       ctx.fillStyle = "rgba(0,0,0,0.4)";
       ctx.beginPath();
-      ctx.roundRect(x, y, 190, 132, 4);
+      ctx.roundRect(x, y, 190, 146, 4);
       ctx.fill();
       ctx.font = "11px monospace"; ctx.textAlign = "left";
       ctx.fillStyle = "#0f0";
@@ -900,9 +919,11 @@
       ctx.fillStyle = "#0f0";
       ctx.fillText(`Cells: ${serverStats.cells} | Eject: ${serverStats.ejected}`, x + 8, y + 76);
       const memStr = serverStats.memKb > 1024 ? `${(serverStats.memKb / 1024).toFixed(1)}MB` : `${serverStats.memKb}KB`;
-      ctx.fillText(`${serverStats.players}p | ${memStr}`, x + 8, y + 90);
+      ctx.fillText(`${serverStats.players}p (${serverStats.clients} online) | ${memStr}`, x + 8, y + 90);
+      ctx.fillStyle = "#888";
+      ctx.fillText(`ID: ${myId !== null ? myId : '—'}`, x + 8, y + 106);
       ctx.fillStyle = "#4af";
-      ctx.fillText(`[Debug Dashboard]`, x + 8, y + 106);
+      ctx.fillText(`[Debug Dashboard]`, x + 8, y + 120);
     }
 
     function drawScore() {
@@ -1059,8 +1080,25 @@
 
       // Spectate timer: show death screen after spectate duration (checked per-frame, not per-snapshot)
       if (!alive && deathTime > 0 && now - deathTime > SPECTATE_DURATION) {
+        console.log(`[DEATH] Spectate timer expired, showing death screen`);
         showDeath();
         deathTime = 0;
+      }
+
+      // Snapshot timeout: if connected and ALIVE but no snapshots for 3s, reconnect
+      // Skip when dead — the reliable !dead: message already handled death, connection stays for respawn
+      if (alive) {
+        const snapshotRef = lastSnapTime > 0 ? lastSnapTime : connectTime;
+        if (myId !== null && snapshotRef > 0 && now - snapshotRef > 3000 && activeTransport) {
+          console.warn("No snapshots for 3s, forcing full reconnect");
+          resetGameState();
+          if (clientTickHandle) { clearInterval(clientTickHandle); clientTickHandle = null; }
+          dgWriter = null; streamWriter = null;
+          try { activeTransport.close(); } catch (_) {}
+          activeTransport = null;
+          showStatus("Reconnecting...", false);
+          main(currentRoom);
+        }
       }
 
       requestAnimationFrame(render);
@@ -1085,14 +1123,21 @@
 
     // --- Network ---
     async function readDatagrams(transport) {
-      const reader = transport.datagrams.readable.getReader();
-      try {
-        while (true) {
-          const {value, done} = await reader.read();
-          if (done) break;
-          try { onSnapshot(value); } catch (e) { console.error("Snapshot parse error:", e); }
-        }
-      } catch (e) { /* closed */ }
+      while (activeTransport === transport) {
+        const reader = transport.datagrams.readable.getReader();
+        try {
+          while (true) {
+            const {value, done} = await reader.read();
+            if (done) { console.log("[DG] reader done"); break; }
+            try { onSnapshot(value); } catch (e) { console.error("Snapshot parse error:", e); }
+          }
+        } catch (e) { console.log("[DG] reader error:", e); }
+        // Release the lock so we can create a new reader
+        try { reader.releaseLock(); } catch (_) {}
+        if (activeTransport !== transport) break;
+        console.log("[DG] reader exited, restarting...");
+        await new Promise(r => setTimeout(r, 100)); // brief pause before retry
+      }
     }
 
     let streamWriter = null;
@@ -1121,6 +1166,7 @@
       });
       await transport.ready;
       activeTransport = transport;
+      connectTime = performance.now();
       showStatus("Connected");
 
       readDatagrams(transport);
@@ -1177,6 +1223,17 @@
             const name = line.slice(13);
             killFeed.push({text: `${name} left`, color: "#888", time: performance.now()});
             while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
+          } else if (line.startsWith("!dead:")) {
+            // Reliable death notification (backup for when datagrams fail)
+            const deadId = parseInt(line.slice(6), 10);
+            console.log(`[DEATH] Reliable stream: deadId=${deadId} myId=${myId} alive=${alive}`);
+            if (deadId === myId && alive) {
+              console.log(`[DEATH] Setting alive=false via reliable stream`);
+              alive = false;
+              for (const c of myCells) { wobblePhases.delete(c.cellId); }
+              myCells = [];
+              deathTime = performance.now();
+            }
           } else if (line.startsWith("!error:")) {
             sessionToken = null;
           }
@@ -1185,23 +1242,29 @@
     }
 
     async function main(roomName) {
+      const gen = ++mainGeneration;
       const MAX_RETRIES = 10;
       let retries = 0;
       while (retries < MAX_RETRIES) {
+        if (gen !== mainGeneration) return;
         try {
           await connect(roomName);
         } catch (e) {
+          if (gen !== mainGeneration) return;
           const msg = e.message || String(e);
           console.error("Connection error:", e);
           if (msg.includes("not supported")) {
             showStatus("WebTransport not supported — use Chrome or Edge on desktop/Android", true);
-            return; // don't retry
+            return;
           }
           showStatus(`Connection failed: ${msg}`, true);
         } finally {
-          if (clientTickHandle) { clearInterval(clientTickHandle); clientTickHandle = null; }
-          dgWriter = null; streamWriter = null;
+          if (gen === mainGeneration) {
+            if (clientTickHandle) { clearInterval(clientTickHandle); clientTickHandle = null; }
+            dgWriter = null; streamWriter = null;
+          }
         }
+        if (gen !== mainGeneration) return;
         retries++;
         if (retries < MAX_RETRIES) {
           const delay = Math.min(1000 * retries, 5000);
@@ -1209,7 +1272,7 @@
           await new Promise(r => setTimeout(r, delay));
         }
       }
-      showStatus("Disconnected — could not reach server", true);
+      if (gen === mainGeneration) showStatus("Disconnected — could not reach server", true);
     }
 
     // --- Lobby ---
@@ -1222,11 +1285,11 @@
     });
 
     function startGame() {
-      const room = document.getElementById("roomInput").value.trim() || "default";
+      currentRoom = document.getElementById("roomInput").value.trim() || "default";
       myName = document.getElementById("nameInput").value.trim() || "Player";
       document.getElementById("lobby").style.display = "none";
       resetGameState();
-      main(room);
+      main(currentRoom);
     }
 
     function resetGameState() {
@@ -1249,15 +1312,42 @@
       cellVisuals.clear();
       wobblePhases.clear();
       inputSendTimes.clear();
+      // Clear all remaining session state
+      pellets.clear();
+      nameCache.clear();
+      leaderboard = [];
+      killFeed.length = 0;
+      recentInputs.length = 0;
+      serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0, clients: 0};
+      camX = MAP_W / 2; camY = MAP_H / 2; zoom = 1.0;
+      targetCamX = camX; targetCamY = camY; targetZoom = 1.0;
+      targetDirX = 0; targetDirY = 0;
+      actionFlags = 0; ejectHeld = false;
+      packetCount = 0; lostPackets = 0;
+      smoothInterval = TICK_MS; smoothJitter = 0; interpDelay = 100;
+      connectTime = 0;
     }
 
     document.getElementById("playAgainBtn").addEventListener("click", () => {
       document.getElementById("death").style.display = "none";
-      resetGameState();
-      // Close existing connection — main() reconnect loop will start a fresh one
-      if (activeTransport) {
-        activeTransport.close();
-        activeTransport = null;
+      // Reset local visual/prediction state but keep connection alive
+      alive = true;
+      peakMass = 0;
+      lastMass = 0;
+      deathTime = 0;
+      myCells = [];
+      selfState = null;
+      inputBuffer.length = 0;
+      inputSeq = 0;
+      interpBuffer.length = 0;
+      cellVisuals.clear();
+      wobblePhases.clear();
+      inputSendTimes.clear();
+      killFeed.length = 0;
+      recentInputs.length = 0;
+      // Tell server to respawn us on the same connection
+      if (streamWriter) {
+        streamWriter.write(new TextEncoder().encode("!respawn\n")).catch(() => {});
       }
     });
   </script>

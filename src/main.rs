@@ -9,6 +9,7 @@ use tokio::sync::{broadcast, watch};
 use wtransport::{Endpoint, Identity, ServerConfig};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 // --- Tick profiling ring buffer ---
 const TICK_LOG_CAP: usize = 1200; // 60 seconds at 20Hz
@@ -118,9 +119,10 @@ const ENTITY_EJECTED: u8 = 4;      // 13 bytes: [f32 x, f32 y, f32 radius, u8 co
 const ENTITY_VIRUS: u8 = 5;        // 8 bytes: [f32 x, f32 y]
 const ENTITY_LEADERBOARD: u8 = 6;  // 6 bytes: [u16 id, f32 mass]
 const ENTITY_SELF_STATE: u8 = 7;   // 8 bytes: [u16 id, u32 last_input_seq, u16 cell_count]
-const ENTITY_SERVER_STATS: u8 = 8; // 20 bytes: [u32 tick_us, u16 player_count, u16 budget_bps, u32 mem_kb, u32 peak_tick_us, u16 cell_count, u16 ejected_count]
+const ENTITY_SERVER_STATS: u8 = 8; // 22 bytes: [u32 tick_us, u16 player_count, u16 budget_bps, u32 mem_kb, u32 peak_tick_us, u16 cell_count, u16 ejected_count, u16 client_count]
 
 const CLIENT_TIMEOUT_TICKS: u32 = 200;
+const SPECTATE_TICKS: u32 = 200; // 10 seconds at 20 tick/s — dead player stays in world during spectate
 const RECONNECT_GRACE_TICKS: u32 = 600;
 const MAX_DGRAMS_PER_SEC: u32 = 60;
 const MAX_INPUT_REDUNDANCY: usize = 10;
@@ -254,6 +256,10 @@ struct Player {
     wander_dy: f32,
     ai_cooldown: u8,  // ticks until next AI re-evaluation (holds direction between evals)
     personality: u8,   // 0=Grazer, 1=Hunter, 2=Opportunist, 3=Coward, 255=human
+    // Death/spectate: player stays in world during spectate so snapshots keep flowing
+    death_tick: u32,                    // 0 = alive, >0 = tick when died
+    spectate_target: Option<u64>,       // killer's player ID for camera
+    spectate_cam: (f32, f32, f32),      // (x, y, zoom) last known spectate camera
 }
 
 impl Player {
@@ -266,6 +272,7 @@ impl Player {
             last_input_seq: 0, prev_actions: 0,
             name, color, eject_cooldown: 0,
             is_bot: false, wander_ticks: 0, wander_dx: 0.0, wander_dy: 0.0, ai_cooldown: 0, personality: 255,
+            death_tick: 0, spectate_target: None, spectate_cam: (MAP_W / 2.0, MAP_H / 2.0, 0.5),
         }
     }
 
@@ -400,8 +407,7 @@ struct ClientHandle {
     last_active_tick: u32,
     dgram_count: u32,
     rate_window_tick: u32,
-    killed_by: Option<u64>, // player id of killer (for spectating after death)
-    spectate_pos: Option<(f32, f32, f32)>, // (x, y, zoom) last known killer position
+    generation: u64, // unique per-connection, prevents stale cleanup from removing new handles
 }
 
 struct Room {
@@ -776,6 +782,20 @@ fn tick_room(room: &Room) {
         }
     }
 
+    // Capture killer positions BEFORE cells are removed (needed for spectate camera in chain-eat scenarios)
+    let killer_positions: HashMap<u64, (f32, f32, f32)> = {
+        let mut map = HashMap::new();
+        for &(eater_pid, _, _, _) in &eat_events {
+            if !map.contains_key(&eater_pid) {
+                if let Some(p) = world.players.get(&eater_pid) {
+                    let (cx, cy) = p.center_of_mass();
+                    map.insert(eater_pid, (cx, cy, p.zoom()));
+                }
+            }
+        }
+        map
+    };
+
     // Apply eat events
     let mut killed_cells: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut kill_feed: Vec<(String, String)> = Vec::new();
@@ -819,28 +839,57 @@ fn tick_room(room: &Room) {
             }
         }
     }
-    // Remove dead players and send kill events
-    let dead: Vec<u64> = world.players.iter()
-        .filter(|(_, p)| p.cells.is_empty())
+    // Mark newly dead players (cells eaten) — they stay in world.players during spectate
+    let newly_dead: Vec<u64> = world.players.iter()
+        .filter(|(_, p)| p.cells.is_empty() && p.death_tick == 0)
         .map(|(&id, _)| id)
         .collect();
     for (ename, vname) in &kill_feed {
         let _ = room.event_tx.send((u64::MAX, format!("!event:eat:{ename}:{vname}")));
     }
-    // Set killed_by on dead clients so they can spectate their killer
-    {
-        let mut clients = room.clients.lock().unwrap();
-        for &victim_id in &dead {
-            if let Some(client) = clients.get_mut(&victim_id) {
-                // Find who ate them
-                let killer_id = eat_events.iter()
-                    .find(|(_, _, vp, _)| *vp == victim_id)
-                    .map(|(ep, _, _, _)| *ep);
-                client.killed_by = killer_id;
+    // Send death notification on the reliable stream + mark player as dead
+    // First pass: collect killer camera positions (use pre-captured positions from before cell removal)
+    let death_info: Vec<(u64, Option<u64>, (f32, f32, f32))> = newly_dead.iter().map(|&vid| {
+        let killer_id = eat_events.iter()
+            .find(|(_, _, vp, _)| *vp == vid)
+            .map(|(ep, _, _, _)| *ep);
+        let cam = killer_id
+            .and_then(|kid| killer_positions.get(&kid))
+            .copied()
+            .unwrap_or((MAP_W / 2.0, MAP_H / 2.0, 0.5));
+        (vid, killer_id, cam)
+    }).collect();
+    // Second pass: apply death state (mutable borrow)
+    for (victim_id, killer_id, cam) in &death_info {
+        let _ = room.event_tx.send((u64::MAX, format!("!dead:{victim_id}")));
+        if let Some(player) = world.players.get_mut(victim_id) {
+            player.death_tick = tick;
+            player.spectate_target = *killer_id;
+            player.spectate_cam = *cam;
+        }
+    }
+    // Update spectate camera for all dead players (follow killer in real-time)
+    let dead_spectators: Vec<(u64, Option<u64>)> = world.players.iter()
+        .filter(|(_, p)| p.death_tick > 0)
+        .map(|(&id, p)| (id, p.spectate_target))
+        .collect();
+    for (dead_id, target) in dead_spectators {
+        if let Some(killer_id) = target {
+            if let Some(killer) = world.players.get(&killer_id) {
+                let (cx, cy) = killer.center_of_mass();
+                let z = killer.zoom();
+                if let Some(dead_player) = world.players.get_mut(&dead_id) {
+                    dead_player.spectate_cam = (cx, cy, z);
+                }
             }
         }
     }
-    for &id in &dead {
+    // Remove players who have been dead for the full spectate duration
+    let expired: Vec<u64> = world.players.iter()
+        .filter(|(_, p)| p.death_tick > 0 && tick.saturating_sub(p.death_tick) > SPECTATE_TICKS)
+        .map(|(&id, _)| id)
+        .collect();
+    for &id in &expired {
         world.players.remove(&id);
     }
 
@@ -1033,8 +1082,9 @@ fn tick_room(room: &Room) {
     }
 
     // 12. Bot lifecycle — maintain MIN_PLAYERS in the room
-    let bot_count = players.values().filter(|p| p.is_bot).count();
-    let total = players.len();
+    let alive_players = players.values().filter(|p| p.death_tick == 0).count();
+    let bot_count = players.values().filter(|p| p.is_bot && p.death_tick == 0).count();
+    let total = alive_players;
 
     // Spawn bots if needed
     while total + (players.len() - total) < MIN_PLAYERS && players.len() < MIN_PLAYERS {
@@ -1061,7 +1111,7 @@ fn tick_room(room: &Room) {
     if total > MIN_PLAYERS && bot_count > 0 {
         // Find smallest bot to remove
         let remove_id = players.iter()
-            .filter(|(_, p)| p.is_bot)
+            .filter(|(_, p)| p.is_bot && p.death_tick == 0)
             .min_by(|(_, a), (_, b)| a.total_mass().partial_cmp(&b.total_mass()).unwrap())
             .map(|(&id, _)| id);
         if let Some(id) = remove_id {
@@ -1083,7 +1133,7 @@ fn tick_room(room: &Room) {
     let pellet_positions: Vec<(f32, f32)> = pellets.iter().map(|p| (p.x, p.y)).collect();
 
     let bot_ids: Vec<u64> = players.iter()
-        .filter(|(_, p)| p.is_bot)
+        .filter(|(_, p)| p.is_bot && p.death_tick == 0)
         .map(|(&id, _)| id)
         .collect();
 
@@ -1220,28 +1270,36 @@ fn tick_room(room: &Room) {
 
     // 15. Build per-client snapshots (reuse a single buffer to avoid per-client allocation)
     let mut clients = room.clients.lock().unwrap();
+    let client_count = clients.iter().filter(|(cid, _)| players.get(cid).map_or(false, |p| !p.is_bot)).count() as u16;
     let mut snap_buf: Vec<u8> = Vec::with_capacity(2048);
 
     for (&client_id, handle) in clients.iter_mut() {
-        // Determine camera: own player, or spectate killer if dead
+        // Determine camera: own player (alive or dead-spectating), or fallback
         let (cam_x, cam_y, zoom, view_r, _is_dead) = if let Some(player) = players.get(&client_id) {
-            let (cx, cy) = player.center_of_mass();
-            (cx, cy, player.zoom(), player.viewport_radius(), false)
-        } else if let Some(killer_id) = handle.killed_by {
-            // Spectate the killer
-            if let Some(killer) = players.get(&killer_id) {
-                let (cx, cy) = killer.center_of_mass();
-                let z = killer.zoom();
-                handle.spectate_pos = Some((cx, cy, z));
-                (cx, cy, z, killer.viewport_radius(), true)
-            } else if let Some((sx, sy, sz)) = handle.spectate_pos {
-                // Killer died/disconnected — hold last known position
-                (sx, sy, sz, (1200.0 / sz).max(600.0), true)
+            if player.death_tick > 0 {
+                // Dead but still in world (spectate period) — follow killer's camera
+                // Use a capped viewport to keep snapshot small enough for QUIC datagrams (~1200 bytes)
+                if let Some(target_id) = player.spectate_target {
+                    if let Some(killer) = players.get(&target_id) {
+                        let (cx, cy) = killer.center_of_mass();
+                        let z = killer.zoom().max(0.3); // cap zoom-out to limit visible entities
+                        (cx, cy, z, (1200.0 / z).max(600.0).min(800.0), true)
+                    } else {
+                        let (sx, sy, sz) = player.spectate_cam;
+                        (sx, sy, sz, 800.0, true)
+                    }
+                } else {
+                    let (sx, sy, sz) = player.spectate_cam;
+                    (sx, sy, sz, 800.0, true)
+                }
             } else {
-                (MAP_W / 2.0, MAP_H / 2.0, 0.5, 1200.0, true)
+                // Alive player
+                let (cx, cy) = player.center_of_mass();
+                (cx, cy, player.zoom(), player.viewport_radius(), false)
             }
         } else {
-            continue;
+            // Player fully removed (spectate expired) — send one last snapshot
+            (MAP_W / 2.0, MAP_H / 2.0, 0.5, 1200.0, true)
         };
         let view_r_sq = view_r * view_r;
 
@@ -1367,7 +1425,7 @@ fn tick_room(room: &Room) {
             let ejected_count = ejected.len() as u16;
             snap_buf.push(ENTITY_SERVER_STATS);
             snap_buf.extend_from_slice(&1u16.to_le_bytes());
-            snap_buf.push(20);
+            snap_buf.push(22);
             snap_buf.extend_from_slice(&tick_us.to_le_bytes());
             snap_buf.extend_from_slice(&(players.len() as u16).to_le_bytes());
             snap_buf.extend_from_slice(&budget_bps.to_le_bytes());
@@ -1375,6 +1433,7 @@ fn tick_room(room: &Room) {
             snap_buf.extend_from_slice(&peak_us.to_le_bytes());
             snap_buf.extend_from_slice(&total_cells.to_le_bytes());
             snap_buf.extend_from_slice(&ejected_count.to_le_bytes());
+            snap_buf.extend_from_slice(&client_count.to_le_bytes());
         }
 
         snap_buf.push(ENTITY_END);
@@ -1697,7 +1756,7 @@ async fn handle_client(
         }
     };
 
-    let (id, room, player_name, reply) = if let Some(old_token) = room_name.strip_prefix("!reconnect:") {
+    let (id, room, player_name, reply, my_generation) = if let Some(old_token) = room_name.strip_prefix("!reconnect:") {
         let result = {
             let mut sess = sessions.write().unwrap();
             if let Some(session) = sess.get_mut(old_token) {
@@ -1711,13 +1770,14 @@ async fn handle_client(
                 Some(r) => r,
                 None => { send.write_all(b"!error:room_full\n").await?; return Ok(()); }
             };
+            let my_generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
             {
                 let (snap_watch_tx, _) = watch::channel(Vec::<u8>::new());
                 let tick_now = room.tick_count.load(Ordering::Relaxed);
                 room.clients.lock().unwrap().insert(old_id, ClientHandle {
                     snap_tx: snap_watch_tx, rewind_ticks: 0.0,
                     last_active_tick: tick_now, dgram_count: 0, rate_window_tick: tick_now,
-                    killed_by: None, spectate_pos: None,
+                    generation: my_generation,
                 });
             }
             // Reconnection: merge all cells into one
@@ -1736,7 +1796,7 @@ async fn handle_client(
                 }
             }
             println!("Client {old_id} ({name}) reconnected to room '{rname}'");
-            (old_id, room, name, format!("!id:{old_id}:{tok}\n"))
+            (old_id, room, name, format!("!id:{old_id}:{tok}\n"), my_generation)
         } else {
             send.write_all(b"!error:invalid_token\n").await?;
             return Ok(());
@@ -1775,6 +1835,7 @@ async fn handle_client(
         });
         println!("Client {id} ({player_name}) joined room '{rname}'");
         let color = (id % 12) as u8;
+        let my_generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         room.world.lock().unwrap().players.insert(id, Player::new(player_name.clone(), color));
         {
             let tick_now = room.tick_count.load(Ordering::Relaxed);
@@ -1782,10 +1843,10 @@ async fn handle_client(
             room.clients.lock().unwrap().insert(id, ClientHandle {
                 snap_tx: snap_watch_tx, rewind_ticks: 0.0,
                 last_active_tick: tick_now, dgram_count: 0, rate_window_tick: tick_now,
-                killed_by: None, spectate_pos: None,
+                generation: my_generation,
             });
         }
-        (id, room, player_name, format!("!id:{id}:{token}\n"))
+        (id, room, player_name, format!("!id:{id}:{token}\n"), my_generation)
     };
 
     send.write_all(reply.as_bytes()).await?;
@@ -1910,7 +1971,30 @@ async fn handle_client(
                 while let Some(pos) = leftover.find('\n') {
                     let msg = leftover[..pos].to_string();
                     leftover = leftover[pos + 1..].to_string();
-                    if msg.is_empty() || msg.starts_with('!') { continue; }
+                    if msg.is_empty() { continue; }
+                    // Handle respawn request
+                    if msg == "!respawn" {
+                        let mut world = room.world.lock().unwrap();
+                        if let Some(player) = world.players.get_mut(&id) {
+                            if player.death_tick > 0 {
+                                // Respawn: reset death state, give a new starting cell
+                                let spawn_x = 50.0 + rand_f32() * (MAP_W - 100.0);
+                                let spawn_y = 50.0 + rand_f32() * (MAP_H - 100.0);
+                                player.cells = vec![Cell::new(spawn_x, spawn_y, START_MASS)];
+                                player.death_tick = 0;
+                                player.spectate_target = None;
+                                player.last_input_seq = 0;
+                                println!("Client {id} ({chat_name}) respawned");
+                            }
+                        } else {
+                            // Player was fully removed (spectate expired) — re-insert
+                            let color = (id % 12) as u8;
+                            world.players.insert(id, Player::new(chat_name.clone(), color));
+                            println!("Client {id} ({chat_name}) respawned (re-inserted)");
+                        }
+                        continue;
+                    }
+                    if msg.starts_with('!') { continue; }
                     // Rate limit chat messages
                     let current_tick = room.tick_count.load(Ordering::Relaxed);
                     if current_tick.saturating_sub(last_chat_tick) < STREAM_MSG_RATE_TICKS { continue; }
@@ -1924,8 +2008,17 @@ async fn handle_client(
         }
     }
 
-    room.clients.lock().unwrap().remove(&id);
-    {
+    // Only remove our ClientHandle if it hasn't been replaced by a reconnection
+    let did_remove = {
+        let mut clients = room.clients.lock().unwrap();
+        if clients.get(&id).map_or(false, |h| h.generation == my_generation) {
+            clients.remove(&id);
+            true
+        } else {
+            false
+        }
+    };
+    if did_remove {
         let tick = room.tick_count.load(Ordering::Relaxed);
         let mut sess = sessions.write().unwrap();
         for s in sess.values_mut() {
