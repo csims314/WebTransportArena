@@ -173,6 +173,9 @@
     // Viruses (from reliable stream, updated every ~1s)
     let reliableViruses = []; // [{x, y}]
 
+    // Hold buffers for staggered data — persists last received data across ticks that omit it
+    let heldEjected = []; // [{x, y, radius, color}]
+
     // Kill feed
     const killFeed = []; // [{text, color, time}]
     const KILL_FEED_MAX = 5, KILL_FEED_DURATION = 4000;
@@ -488,6 +491,9 @@
 
       if (snap.tick <= lastProcessedTick) return;
       hideStatus();
+
+      // Update hold buffers for staggered data (only when server sends data)
+      if (snap.ejected.length > 0) heldEjected = snap.ejected;
 
       // Update visual targets for other players' cells
       const seenCells = new Set();
@@ -969,17 +975,14 @@
       ctx.scale(zoom, zoom);
       ctx.translate(-Math.round(camX * zoom) / zoom, -Math.round(camY * zoom) / zoom);
 
-      // Ejected mass from latest snapshot (staggered: only sent every other tick, hold last)
-      const latest = interpBuffer.length > 0 ? interpBuffer[interpBuffer.length - 1] : null;
-      if (latest && latest.ejected.length > 0) {
-        for (const ej of latest.ejected) {
-          ctx.globalAlpha = 0.8;
-          ctx.beginPath();
-          ctx.arc(ej.x, ej.y, ej.radius, 0, Math.PI * 2);
-          ctx.fillStyle = CELL_COLORS[ej.color % CELL_COLORS.length];
-          ctx.fill();
-          ctx.globalAlpha = 1.0;
-        }
+      // Ejected mass from hold buffer (staggered: server sends every other tick, client holds last)
+      for (const ej of heldEjected) {
+        ctx.globalAlpha = 0.8;
+        ctx.beginPath();
+        ctx.arc(ej.x, ej.y, ej.radius, 0, Math.PI * 2);
+        ctx.fillStyle = CELL_COLORS[ej.color % CELL_COLORS.length];
+        ctx.fill();
+        ctx.globalAlpha = 1.0;
       }
 
       // Viruses (from reliable stream, updated ~1s)
@@ -1315,6 +1318,7 @@
       nameCache.clear();
       leaderboard = [];
       reliableViruses = [];
+      heldEjected = [];
       killFeed.length = 0;
       recentInputs.length = 0;
       serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0, clients: 0};
