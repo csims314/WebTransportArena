@@ -144,7 +144,7 @@ const MAX_STREAM_BUFFER: usize = 65536; // 64 KB leftover buffer cap
 const STREAM_MSG_RATE_TICKS: u32 = 4;   // min ticks (200ms) between stream messages per client
 
 // Bots
-const MIN_PLAYERS: usize = 75;
+const MIN_PLAYERS: usize = 150;
 
 const BOT_NAMES: &[&str] = &[
     "Munch", "Blob", "NomNom", "Chomper", "Jelly",
@@ -281,9 +281,7 @@ struct Player {
 }
 
 impl Player {
-    fn new(name: String, color: u8) -> Self {
-        let spawn_x = PELLET_RADIUS + rand_f32() * (MAP_W - 2.0 * PELLET_RADIUS);
-        let spawn_y = PELLET_RADIUS + rand_f32() * (MAP_H - 2.0 * PELLET_RADIUS);
+    fn new(name: String, color: u8, spawn_x: f32, spawn_y: f32) -> Self {
         Self {
             cells: vec![Cell::new(spawn_x, spawn_y, START_MASS)],
             target_x: 0.0, target_y: 0.0,
@@ -419,6 +417,35 @@ fn rand_f32() -> f32 {
         s.set(x);
         (x as u32 as f32) / (u32::MAX as f32)
     })
+}
+
+// Find a spawn position at least `min_dist` away from all existing player cells.
+// Tries up to 20 random positions, falls back to best-of-tries if none is clear.
+fn safe_spawn_pos(players: &HashMap<u64, Player>, min_dist: f32) -> (f32, f32) {
+    let margin = 50.0;
+    let min_dist_sq = min_dist * min_dist;
+    let mut best_pos = (margin + rand_f32() * (MAP_W - 2.0 * margin), margin + rand_f32() * (MAP_H - 2.0 * margin));
+    let mut best_min_d = 0.0f32;
+    for _ in 0..20 {
+        let x = margin + rand_f32() * (MAP_W - 2.0 * margin);
+        let y = margin + rand_f32() * (MAP_H - 2.0 * margin);
+        let mut closest = f32::MAX;
+        for p in players.values() {
+            for c in &p.cells {
+                let dx = x - c.x;
+                let dy = y - c.y;
+                closest = closest.min(dx * dx + dy * dy);
+            }
+        }
+        if closest > min_dist_sq {
+            return (x, y); // found a clear spot
+        }
+        if closest > best_min_d {
+            best_min_d = closest;
+            best_pos = (x, y);
+        }
+    }
+    best_pos // best of 20 tries
 }
 
 fn random_pellet() -> Pellet {
@@ -1178,7 +1205,8 @@ fn tick_room(room: &Room) {
         let bot_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let name_idx = bot_id as usize % BOT_NAMES.len();
         let color = (bot_id % 12) as u8;
-        let mut bot = Player::new(BOT_NAMES[name_idx].to_string(), color);
+        let (sx, sy) = safe_spawn_pos(players, 150.0);
+        let mut bot = Player::new(BOT_NAMES[name_idx].to_string(), color, sx, sy);
         bot.is_bot = true;
         let roll = rand_f32();
         bot.personality = if roll < 0.35 { 0 } else if roll < 0.50 { 1 } else if roll < 0.85 { 2 } else { 3 };
@@ -1970,7 +1998,8 @@ async fn handle_client(
                     }
                 } else {
                     let color = (old_id % 12) as u8;
-                    world.players.insert(old_id, Player::new(name.clone(), color));
+                    let (sx, sy) = safe_spawn_pos(&world.players, 200.0);
+                    world.players.insert(old_id, Player::new(name.clone(), color, sx, sy));
                 }
             }
             println!("Client {old_id} ({name}) reconnected to room '{rname}'");
@@ -2014,7 +2043,11 @@ async fn handle_client(
         println!("Client {id} ({player_name}) joined room '{rname}'");
         let color = (id % 12) as u8;
         let my_generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        room.world.lock().unwrap().players.insert(id, Player::new(player_name.clone(), color));
+        {
+            let mut world = room.world.lock().unwrap();
+            let (sx, sy) = safe_spawn_pos(&world.players, 200.0);
+            world.players.insert(id, Player::new(player_name.clone(), color, sx, sy));
+        }
         {
             let tick_now = room.tick_count.load(Ordering::Relaxed);
             let (snap_watch_tx, _) = watch::channel(Vec::<u8>::new());
@@ -2161,21 +2194,18 @@ async fn handle_client(
                     // Handle respawn request
                     if msg == "!respawn" {
                         let mut world = room.world.lock().unwrap();
+                        let (sx, sy) = safe_spawn_pos(&world.players, 200.0);
                         if let Some(player) = world.players.get_mut(&id) {
                             if player.death_tick > 0 {
-                                // Respawn: reset death state, give a new starting cell
-                                let spawn_x = 50.0 + rand_f32() * (MAP_W - 100.0);
-                                let spawn_y = 50.0 + rand_f32() * (MAP_H - 100.0);
-                                player.cells = vec![Cell::new(spawn_x, spawn_y, START_MASS)];
+                                player.cells = vec![Cell::new(sx, sy, START_MASS)];
                                 player.death_tick = 0;
                                 player.spectate_target = None;
                                 player.last_input_seq = 0;
                                 println!("Client {id} ({chat_name}) respawned");
                             }
                         } else {
-                            // Player was fully removed (spectate expired) — re-insert
                             let color = (id % 12) as u8;
-                            world.players.insert(id, Player::new(chat_name.clone(), color));
+                            world.players.insert(id, Player::new(chat_name.clone(), color, sx, sy));
                             println!("Client {id} ({chat_name}) respawned (re-inserted)");
                         }
                         continue;
