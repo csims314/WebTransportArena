@@ -509,43 +509,40 @@ impl SpatialGrid {
         self.cells.entry(Self::key(x, y)).or_default().push((player_id, cell_idx));
     }
 
-    fn nearby(&self, x: f32, y: f32) -> impl Iterator<Item = &(u64, usize)> {
+    // Zero-allocation: calls f for each nearby entry instead of collecting into a Vec
+    fn for_nearby(&self, x: f32, y: f32, mut f: impl FnMut(&(u64, usize))) {
         let (gx, gy) = Self::key(x, y);
-        let mut result = Vec::new();
         for dx in -1..=1 {
             for dy in -1..=1 {
                 if let Some(v) = self.cells.get(&(gx + dx, gy + dy)) {
-                    result.extend(v.iter());
+                    for item in v { f(item); }
                 }
             }
         }
-        result.into_iter()
     }
 }
 
-// Spatial grid for pellet queries (avoids O(cells * pellets) brute force)
+// Spatial grid for pellet/ejected queries (avoids O(cells * all) brute force)
 struct PelletGrid {
-    cells: HashMap<(i32, i32), Vec<usize>>, // pellet index
+    cells: HashMap<(i32, i32), Vec<usize>>, // entity index
 }
 
 impl PelletGrid {
     fn new() -> Self { Self { cells: HashMap::new() } }
 
-    fn insert(&mut self, x: f32, y: f32, pellet_idx: usize) {
-        self.cells.entry(SpatialGrid::key(x, y)).or_default().push(pellet_idx);
+    fn insert(&mut self, x: f32, y: f32, idx: usize) {
+        self.cells.entry(SpatialGrid::key(x, y)).or_default().push(idx);
     }
 
-    fn nearby(&self, x: f32, y: f32) -> impl Iterator<Item = &usize> {
+    fn for_nearby(&self, x: f32, y: f32, mut f: impl FnMut(usize)) {
         let (gx, gy) = SpatialGrid::key(x, y);
-        let mut result = Vec::new();
         for dx in -1..=1 {
             for dy in -1..=1 {
                 if let Some(v) = self.cells.get(&(gx + dx, gy + dy)) {
-                    result.extend(v.iter());
+                    for &idx in v { f(idx); }
                 }
             }
         }
-        result.into_iter()
     }
 }
 
@@ -616,6 +613,21 @@ fn tick_room(room: &Room) {
     let mut world = room.world.lock().unwrap();
     if world.players.is_empty() { return; }
 
+    // Collect human positions for dormant bot check (bots >1500 units from any human run at half tick rate)
+    let human_positions: Vec<(f32, f32)> = world.players.values()
+        .filter(|p| !p.is_bot && p.death_tick == 0)
+        .map(|p| p.center_of_mass())
+        .collect();
+    let is_dormant = |p: &Player| -> bool {
+        if !p.is_bot || tick % 2 == 0 { return false; } // only dormant on odd ticks
+        let (bx, by) = p.center_of_mass();
+        human_positions.iter().all(|&(hx, hy)| {
+            let dx = bx - hx;
+            let dy = by - hy;
+            dx * dx + dy * dy > 1500.0 * 1500.0
+        })
+    };
+
     // 1. Process inputs + move cells
     let player_ids: Vec<u64> = world.players.keys().copied().collect();
     let mut new_ejected: Vec<EjectedMass> = Vec::new();
@@ -626,6 +638,9 @@ fn tick_room(room: &Room) {
             Some(p) => p,
             None => continue,
         };
+
+        // Dormant bots skip movement on odd ticks
+        if is_dormant(player) { continue; }
 
         // Decrement eject cooldown
         player.eject_cooldown = player.eject_cooldown.saturating_sub(1);
@@ -818,13 +833,13 @@ fn tick_room(room: &Room) {
     for (&pid, player) in &world.players {
         for (ci, cell) in player.cells.iter().enumerate() {
             let r = cell.radius();
-            for &(other_pid, other_ci) in grid.nearby(cell.x, cell.y) {
-                if other_pid == pid { continue; }
+            grid.for_nearby(cell.x, cell.y, |&(other_pid, other_ci)| {
+                if other_pid == pid { return; }
                 if let Some(other_player) = world.players.get(&other_pid) {
-                    if other_ci >= other_player.cells.len() { continue; }
+                    if other_ci >= other_player.cells.len() { return; }
                     let other_cell = &other_player.cells[other_ci];
                     let or = other_cell.radius();
-                    if r <= or * EAT_RATIO { continue; }
+                    if r <= or * EAT_RATIO { return; }
                     let dx = cell.x - other_cell.x;
                     let dy = cell.y - other_cell.y;
                     let dist = (dx * dx + dy * dy).sqrt();
@@ -832,7 +847,7 @@ fn tick_room(room: &Room) {
                         eat_events.push((pid, ci, other_pid, other_ci));
                     }
                 }
-            }
+            });
         }
     }
 
@@ -958,16 +973,17 @@ fn tick_room(room: &Room) {
     for player in players.values_mut() {
         for cell in &mut player.cells {
             let r = cell.radius();
-            for &pi in pellet_grid.nearby(cell.x, cell.y) {
-                if pi >= pellets.len() { continue; }
+            let r_sq = (r + PELLET_RADIUS) * (r + PELLET_RADIUS);
+            pellet_grid.for_nearby(cell.x, cell.y, |pi| {
+                if pi >= pellets.len() { return; }
                 let pellet = &pellets[pi];
                 let dx = cell.x - pellet.x;
                 let dy = cell.y - pellet.y;
-                if dx * dx + dy * dy < (r + PELLET_RADIUS) * (r + PELLET_RADIUS) {
+                if dx * dx + dy * dy < r_sq {
                     cell.mass += PELLET_MASS;
                     eaten_pellet_ids.push(pellet.id);
                 }
-            }
+            });
         }
     }
     eaten_pellet_ids.sort_unstable();
@@ -993,8 +1009,8 @@ fn tick_room(room: &Room) {
     for player in players.values_mut() {
         for cell in &mut player.cells {
             let r = cell.radius();
-            for &ei in ejected_grid.nearby(cell.x, cell.y) {
-                if ei >= ejected.len() { continue; }
+            ejected_grid.for_nearby(cell.x, cell.y, |ei| {
+                if ei >= ejected.len() { return; }
                 let ej = &ejected[ei];
                 let er = mass_to_radius(ej.mass);
                 let dx = cell.x - ej.x;
@@ -1003,7 +1019,7 @@ fn tick_room(room: &Room) {
                     cell.mass += ej.mass;
                     eaten_ejected.push(ei);
                 }
-            }
+            });
         }
     }
     eaten_ejected.sort_unstable();
@@ -1194,137 +1210,155 @@ fn tick_room(room: &Room) {
         }
     }
 
-    // 13. Bot AI — compute inputs for each bot
-    // Collect non-bot cell positions for AI decision-making
-    let other_cells: Vec<(u64, f32, f32, f32, bool)> = players.iter()
-        .flat_map(|(&pid, p)| {
-            p.cells.iter().map(move |c| (pid, c.x, c.y, c.radius(), p.is_bot))
-        })
-        .collect();
-    let pellet_positions: Vec<(f32, f32)> = pellets.iter().map(|p| (p.x, p.y)).collect();
-
+    // 13. Bot AI — compute inputs using spatial grid queries (not global scans)
     let bot_ids: Vec<u64> = players.iter()
         .filter(|(_, p)| p.is_bot && p.death_tick == 0)
         .map(|(&id, _)| id)
         .collect();
 
     for &bot_id in &bot_ids {
-        let bot = match players.get_mut(&bot_id) {
-            Some(p) => p,
-            None => continue,
+        // Extract bot state immutably first, then do spatial queries, then write back
+        let (bx, by, br, personality, wander_ticks, total_mass) = {
+            let bot = match players.get(&bot_id) { Some(p) => p, None => continue };
+            if bot.ai_cooldown > 1 {
+                // Just decrement cooldown without full AI eval
+                if let Some(b) = players.get_mut(&bot_id) { b.ai_cooldown -= 1; }
+                continue;
+            }
+            let (cx, cy) = bot.center_of_mass();
+            let br = bot.cells.iter().map(|c| c.radius()).fold(0.0f32, f32::max);
+            (cx, cy, br, bot.personality, bot.wander_ticks, bot.total_mass())
         };
-
-        // Only re-evaluate AI every N ticks — prevents oscillation
-        bot.ai_cooldown = bot.ai_cooldown.saturating_sub(1);
-        if bot.ai_cooldown > 0 { continue; }
-        bot.ai_cooldown = 5;
-
-        let params = bot_params(bot.personality);
-        let (bx, by) = bot.center_of_mass();
-        let br = bot.cells.iter().map(|c| c.radius()).fold(0.0f32, f32::max);
-        bot.wander_ticks = bot.wander_ticks.saturating_sub(5);
+        // Cooldown reached 0 or 1 — evaluate AI
+        let params = bot_params(personality);
 
         let mut action = 0u8;
+        let mut target_x = 0.0f32;
+        let mut target_y = 0.0f32;
+        let mut new_cooldown = 5u8;
+        let mut decided = false;
 
-        // Priority 1: Flee from larger nearby cells
+        // Priority 1: Flee from larger nearby cells (spatial query)
         let mut flee_dx = 0.0f32;
         let mut flee_dy = 0.0f32;
         let mut flee = false;
-        for &(pid, cx, cy, cr, _) in &other_cells {
-            if pid == bot_id { continue; }
-            let dx = cx - bx;
-            let dy = cy - by;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < params.flee_range && cr > br * params.flee_ratio {
-                flee_dx -= dx / dist.max(1.0);
-                flee_dy -= dy / dist.max(1.0);
-                flee = true;
+        grid.for_nearby(bx, by, |&(pid, ci)| {
+            if pid == bot_id { return; }
+            if let Some(other) = players.get(&pid) {
+                if ci >= other.cells.len() { return; }
+                let c = &other.cells[ci];
+                let cr = c.radius();
+                let dx = c.x - bx;
+                let dy = c.y - by;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < params.flee_range && cr > br * params.flee_ratio {
+                    flee_dx -= dx / dist.max(1.0);
+                    flee_dy -= dy / dist.max(1.0);
+                    flee = true;
+                }
             }
-        }
+        });
         if flee {
             let len = (flee_dx * flee_dx + flee_dy * flee_dy).sqrt().max(0.01);
-            bot.target_x = flee_dx / len;
-            bot.target_y = flee_dy / len;
-            bot.prev_actions = action;
-            continue;
+            target_x = flee_dx / len;
+            target_y = flee_dy / len;
+            decided = true;
         }
 
-        // Priority 2: Chase smaller nearby cells
-        let mut best_dist = params.chase_range;
-        let mut chase_target = None;
-        for &(pid, cx, cy, cr, is_bot_target) in &other_cells {
-            if pid == bot_id { continue; }
-            if is_bot_target && !params.chase_bots { continue; }
-            let dx = cx - bx;
-            let dy = cy - by;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < best_dist && br > cr * params.chase_ratio {
-                best_dist = dist;
-                chase_target = Some((dx, dy, dist));
+        // Priority 2: Chase smaller nearby cells (spatial query)
+        if !decided {
+            let mut best_dist = params.chase_range;
+            let mut chase_target = None;
+            grid.for_nearby(bx, by, |&(pid, ci)| {
+                if pid == bot_id { return; }
+                if let Some(other) = players.get(&pid) {
+                    if ci >= other.cells.len() { return; }
+                    let c = &other.cells[ci];
+                    let cr = c.radius();
+                    if other.is_bot && !params.chase_bots { return; }
+                    let dx = c.x - bx;
+                    let dy = c.y - by;
+                    let dist = (dx * dx + dy * dy).sqrt();
+                    if dist < best_dist && br > cr * params.chase_ratio {
+                        best_dist = dist;
+                        chase_target = Some((dx, dy, dist));
+                    }
+                }
+            });
+            if let Some((dx, dy, dist)) = chase_target {
+                target_x = dx / dist.max(0.01);
+                target_y = dy / dist.max(0.01);
+                if dist < SPLIT_LAUNCH_SPEED * SPLIT_LAUNCH_TICKS as f32 * 2.0 && rand_f32() < params.split_chance {
+                    action |= 1;
+                }
+                if personality == 1 { new_cooldown = 10; }
+                decided = true;
             }
-        }
-        if let Some((dx, dy, dist)) = chase_target {
-            bot.target_x = dx / dist.max(0.01);
-            bot.target_y = dy / dist.max(0.01);
-            if dist < SPLIT_LAUNCH_SPEED * SPLIT_LAUNCH_TICKS as f32 * 2.0 && rand_f32() < params.split_chance {
-                action |= 1;
-            }
-            // Hunter: hold chase direction longer (500ms)
-            if bot.personality == 1 { bot.ai_cooldown = 10; }
-            bot.prev_actions = action;
-            continue;
         }
 
-        // Random eject (Opportunist: mimics accidental W-taps)
-        if params.eject_chance > 0.0 && bot.total_mass() > 200.0 && rand_f32() < params.eject_chance {
+        // Random eject (Opportunist)
+        if !decided && params.eject_chance > 0.0 && total_mass > 200.0 && rand_f32() < params.eject_chance {
             action |= 2;
         }
 
-        // Priority 3: Seek nearest pellet
-        let mut best_pellet_dist = params.pellet_range;
-        let mut pellet_target = None;
-        for &(px, py) in &pellet_positions {
-            let dx = px - bx;
-            let dy = py - by;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist < best_pellet_dist {
-                best_pellet_dist = dist;
-                pellet_target = Some((dx, dy, dist));
+        // Priority 3: Seek nearest pellet (spatial query)
+        if !decided {
+            let mut best_pellet_dist = params.pellet_range;
+            let mut pellet_target = None;
+            pellet_grid.for_nearby(bx, by, |pi| {
+                if pi >= pellets.len() { return; }
+                let p = &pellets[pi];
+                let dx = p.x - bx;
+                let dy = p.y - by;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist < best_pellet_dist {
+                    best_pellet_dist = dist;
+                    pellet_target = Some((dx, dy, dist));
+                }
+            });
+            if let Some((dx, dy, dist)) = pellet_target {
+                target_x = dx / dist.max(0.01);
+                target_y = dy / dist.max(0.01);
+                decided = true;
             }
-        }
-        if let Some((dx, dy, dist)) = pellet_target {
-            bot.target_x = dx / dist.max(0.01);
-            bot.target_y = dy / dist.max(0.01);
-            bot.prev_actions = action;
-            continue;
         }
 
-        // Priority 4: Wander
-        if bot.wander_ticks == 0 {
-            let angle = rand_f32() * std::f32::consts::TAU;
-            let mut wx = angle.cos();
-            let mut wy = angle.sin();
-            // Edge bias (Coward: wander toward nearest corner)
-            if params.edge_bias > 0.0 {
-                let edge_dx = if bx < MAP_W / 2.0 { -1.0 } else { 1.0 };
-                let edge_dy = if by < MAP_H / 2.0 { -1.0 } else { 1.0 };
-                wx = wx * (1.0 - params.edge_bias) + edge_dx * params.edge_bias;
-                wy = wy * (1.0 - params.edge_bias) + edge_dy * params.edge_bias;
-                let len = (wx * wx + wy * wy).sqrt().max(0.01);
-                wx /= len;
-                wy /= len;
+        // Write back AI results to the bot
+        if let Some(bot) = players.get_mut(&bot_id) {
+            bot.ai_cooldown = new_cooldown;
+            bot.wander_ticks = wander_ticks.saturating_sub(5);
+
+            if decided {
+                bot.target_x = target_x;
+                bot.target_y = target_y;
+                bot.prev_actions = action;
+            } else {
+                // Priority 4: Wander
+                if bot.wander_ticks == 0 {
+                    let angle = rand_f32() * std::f32::consts::TAU;
+                    let mut wx = angle.cos();
+                    let mut wy = angle.sin();
+                    if params.edge_bias > 0.0 {
+                        let edge_dx = if bx < MAP_W / 2.0 { -1.0 } else { 1.0 };
+                        let edge_dy = if by < MAP_H / 2.0 { -1.0 } else { 1.0 };
+                        wx = wx * (1.0 - params.edge_bias) + edge_dx * params.edge_bias;
+                        wy = wy * (1.0 - params.edge_bias) + edge_dy * params.edge_bias;
+                        let len = (wx * wx + wy * wy).sqrt().max(0.01);
+                        wx /= len;
+                        wy /= len;
+                    }
+                    bot.wander_dx = wx;
+                    bot.wander_dy = wy;
+                    bot.wander_ticks = params.wander_min + (rand_f32() * (params.wander_max - params.wander_min) as f32) as u32;
+                }
+                if (personality == 1 || personality == 2) && rand_f32() < 0.01 {
+                    action |= 1;
+                }
+                bot.target_x = bot.wander_dx;
+                bot.target_y = bot.wander_dy;
+                bot.prev_actions = action;
             }
-            bot.wander_dx = wx;
-            bot.wander_dy = wy;
-            bot.wander_ticks = params.wander_min + (rand_f32() * (params.wander_max - params.wander_min) as f32) as u32;
         }
-        // Spontaneous split while wandering (Hunter/Opportunist)
-        if (bot.personality == 1 || bot.personality == 2) && rand_f32() < 0.01 {
-            action |= 1;
-        }
-        bot.target_x = bot.wander_dx;
-        bot.target_y = bot.wander_dy;
-        bot.prev_actions = action;
     }
 
     // 14. Build leaderboard + broadcast via reliable stream (every 5 ticks)
