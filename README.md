@@ -29,18 +29,23 @@ cargo run
   - **Coward** -- survival-focused edge-hugger, rarely engages
 - Bots spawn at varied sizes (mass 10--500) for a more natural-feeling lobby
 - Random spawn positions across the 5000x5000 map
-- Death spectating -- camera follows your killer for 10 seconds before the death screen appears
+- Death spectating -- camera follows your killer for 5 seconds before the death screen appears
 
 **Networking**
 - Authoritative server at 20 Hz tick rate
+- Quantized snapshot protocol with hard MTU budget (1150 bytes) -- positions encoded as i16 offsets from camera center at 1/4 game-unit precision, radii as u8, priority-sorted by distance with own cells always first
+- Tagged entity format: type tag + count + per-entity size, allowing graceful skip of unknown types
+- Ejected mass staggered to every other tick to reduce datagram size
+- Leaderboard, server stats, and viruses sent via reliable stream instead of datagrams to stay within MTU budget
 - Client-side prediction with server reconciliation (rollback unconfirmed inputs)
 - Frame-rate-independent exponential smoothing for other players
 - Reconciliation error decay -- corrections from server snapshots are absorbed as exponentially decaying offsets (100ms halflife) rather than snapping, producing smooth visual corrections even under packet loss
 - Pixel-snapped camera -- camera translation is rounded to physical pixels to eliminate sub-pixel jitter on the background grid and static world elements
-- Adaptive interpolation delay (adjusts to jitter)
+- Adaptive interpolation delay (50--200ms, adjusts to measured jitter)
 - Input redundancy (last 3 inputs sent per packet to handle loss)
 - Delta-encoded pellet updates over reliable stream
 - Reconnection with 30-second grace period (preserves your cells)
+- Bandwidth monitoring -- cumulative bytes sent/received tracked via atomics, exposed on debug dashboard
 
 **Client Smoothing Architecture**
 
@@ -58,17 +63,18 @@ All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame
 - Minimap with player position indicator
 - Score display and peak score on death
 - Network stats: FPS, RTT, packet loss %, interpolation delay
-- Server performance: tick duration, peak tick time, budget %, cell/ejected counts, memory, player count
+- Server performance: tick duration, peak tick time, budget %, cell/ejected counts, memory, player count, online client count
 - Lobby screen with name and room selection
 - Dark theme toggle (persists via localStorage), applies to lobby, game background, and grid
-- Wobble/jelly cell physics for visual flair
+- Wobble/jelly cell physics for visual flair (layered sine waves, 30 boundary points per cell)
 
 **Debug Dashboard**
-- Available at `/debug` endpoint
-- Tick duration chart (last 60 seconds at 20Hz resolution)
+- Available at `/debug` endpoint (clickable link in the in-game HUD)
+- Tick duration chart (last 60 seconds at 20Hz resolution, 1200-sample ring buffer)
 - Entity count chart (cells, ejected mass over time)
+- Bandwidth chart (sent/received KB/s computed from cumulative byte counters)
 - Spike detection with configurable threshold
-- Live stats: average tick time, peak tick time, player count, memory usage, uptime
+- Live stats: average tick time, peak tick time, player count, memory usage, uptime, total bandwidth (sent/received)
 - Auto-refreshes every second
 
 ## Controls
@@ -106,29 +112,33 @@ All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame
 ```
 Browser (vanilla JS, Canvas 2D)       Rust Server (authoritative, 20 Hz)
 ----------------------------------     -------------------------------------
-Mouse direction + actions  -datagram->  Apply inputs, move cells
+Direction + actions       -datagram->  Apply inputs, move cells
   [i8 dir_x, i8 dir_y, u8 actions]    Eat logic (pellets, players, ejected)
   + seq number + snapshot ack          Split/merge/eject physics
-                                       Virus interaction (pop + feed)
+  + redundant prior inputs             Virus interaction (pop + feed)
                                        Bot AI (4 personalities, 40 bots)
                                        Mass decay
                                        Build per-client viewport snapshot
 
-Parse binary snapshot     <-datagram-  Tagged entity format:
-  -> reconcile own cells (rollback)      cells, ejected, viruses,
-  -> error decay smoothing               leaderboard, self-state,
-  -> interpolate other players           server stats
-  -> render at 60fps (pixel-snapped)
+Parse quantized snapshot  <-datagram-  Tagged entity format (MTU-budgeted):
+  -> reconcile own cells (rollback)      [tag, count, size_per] per section
+  -> error decay smoothing               Player cells: i16 offsets, u8 radius
+  -> smooth other players (60ms)         Ejected mass: staggered every 2nd tick
+  -> render at 60fps (pixel-snapped)     Self-state: input ack + cell count
 
 Pellet map (local)        <--stream--  Delta-encoded pellet spawn/eat
 Kill feed, names, events  <--stream--  Reliable delivery via bidi stream
+Leaderboard (top 10)      <--stream--  Broadcast every 250ms (5 ticks)
+Server stats              <--stream--  Broadcast every 500ms (10 ticks)
+Virus positions           <--stream--  Broadcast every 1s (20 ticks)
 
 Debug dashboard at /debug              Tick profiling ring buffer (1200 samples)
   tick duration charts                   entity counts, spike detection
-  entity count graphs                    memory + player tracking
+  entity count graphs                    bandwidth monitoring (sent/recv KB/s)
+  bandwidth charts (KB/s)                memory + player tracking
 ```
 
-The server is a single Rust binary (`src/main.rs`, ~2000 lines) with the client (`index.html`, ~1350 lines) embedded at compile time via `include_str!`. No build step for the client. See `CLAUDE.md` for the full protocol specification and deployment details.
+The server is a single Rust binary (`src/main.rs`, ~2100 lines) with the client (`index.html`, ~1350 lines) embedded at compile time via `include_str!`. No build step for the client. See `CLAUDE.md` for the full protocol specification and deployment details.
 
 ## Configuration
 

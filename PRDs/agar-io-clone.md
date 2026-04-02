@@ -6,7 +6,7 @@
 
 1. **One server file, one client file.** The entire server is `src/main.rs`. The entire client is `index.html` (inline JS, no build step). Do not create additional source files unless `main.rs` exceeds ~1000 lines.
 2. **No client frameworks.** Vanilla JS only. Canvas 2D for rendering. No React, no bundler.
-3. **Binary protocols only for game state.** Datagrams use hand-packed little-endian binary. The reliable stream uses UTF-8 text lines for chat, events, and setup commands.
+3. **Binary protocols only for game state.** Datagrams use hand-packed little-endian binary with quantized positions (i16 camera-relative, u8 radius). The reliable stream uses UTF-8 text lines for chat, events, leaderboard, server stats, viruses, and setup commands.
 4. **Constants must stay in sync.** Any constant duplicated between server and client (movement speed, map size, radius factor, tick interval) must match exactly.
 5. **`index.html` is embedded at compile time** via `include_str!("../index.html")` with two placeholders replaced at runtime: `__CERT_HASH__` and `__WT_PORT__`.
 
@@ -18,8 +18,8 @@
 project/
   Cargo.toml           # binary name: webtransport-chat
   Cargo.lock
-  src/main.rs          # entire server (~2000 lines)
-  index.html           # entire client (inline JS, ~1350 lines)
+  src/main.rs          # entire server (~2100 lines)
+  index.html           # entire client (inline JS, ~1355 lines)
   Dockerfile           # multi-stage: rust:1.94-slim -> debian:bookworm-slim
   deploy.sh            # production deploy to GCE VM
   .gitignore           # /target, *.key
@@ -53,27 +53,28 @@ An agar.io clone: players control circular cells on a 5000x5000 map. Eat pellets
 
 ### Core Mechanics
 
-- **Movement**: Mouse-directed. Each cell moves toward a target point computed as `center_of_mass + normalized_direction * CURSOR_DISTANCE`. Speed decreases with mass: `BASE_SPEED * mass^SPEED_EXPONENT`.
+- **Movement**: Mouse-directed. Each cell moves toward a target point computed as `center_of_mass + normalized_direction * CURSOR_DISTANCE`. Speed decreases with mass: `BASE_SPEED * mass^SPEED_EXPONENT`. Movement is throttled by `min(distance_to_target / CURSOR_DISTANCE, 1.0)` so cells slow down when near the target point.
 - **Eating pellets**: Player cell overlapping a pellet (sum of radii) absorbs `PELLET_MASS`.
 - **Eating players**: Cell A eats cell B if A's radius > B's radius * `EAT_RATIO` (1.1) and the center of B is within A's radius minus B's radius * `EAT_OVERLAP` (0.6). Cross-player only.
-- **Splitting** (Space, edge-triggered): Each cell >= `MIN_MASS_SPLIT` (35) divides in half. The new cell launches in the cursor direction at `SPLIT_LAUNCH_SPEED` (16 px/tick) for `SPLIT_LAUNCH_TICKS` (12). A merge timer of `MERGE_DELAY_TICKS` (600 = 30s) prevents immediate recombination. Max 16 cells per player.
-- **Ejecting mass** (W, level-triggered with cooldown): Largest cell with mass >= `MIN_MASS_EJECT` (35) loses `EJECT_MASS_COST` (16). A blob of mass `EJECT_PELLET_MASS` (13) launches in the cursor direction at `EJECT_SPEED` (10) decelerating over `EJECT_DECEL_TICKS` (20). Cooldown: `EJECT_COOLDOWN_TICKS` (5).
+- **Splitting** (Space, edge-triggered): Each cell >= `MIN_MASS_SPLIT` (35) divides in half. The new cell launches in the cursor direction at `SPLIT_LAUNCH_SPEED` (16 px/tick) for `SPLIT_LAUNCH_TICKS` (12). A merge timer of `MERGE_DELAY_TICKS` (600 = 30s) prevents immediate recombination. Max 16 cells per player. Cells are split in order of descending mass.
+- **Ejecting mass** (W, level-triggered with cooldown): Largest cell with mass >= `MIN_MASS_EJECT` (35) loses `EJECT_MASS_COST` (16). A blob of mass `EJECT_PELLET_MASS` (13) launches in the cursor direction at `EJECT_SPEED` (10) decelerating over `EJECT_DECEL_TICKS` (20). Cooldown: `EJECT_COOLDOWN_TICKS` (5). Ejected mass spawns offset from the cell edge by `radius + 5` units.
 - **Merging**: Same-player cells with expired merge timers that overlap (distance < sum of radii) merge. The smaller cell's mass transfers to the larger.
-- **Cell push-apart**: Same-player cells that cannot merge yet push each other apart to prevent stacking. Overlap * 0.4 push magnitude. Coincident cells pushed along a deterministic axis derived from cell ID.
-- **Viruses**: Green spiked circles. Cells larger than a virus that touch it explode into up to 8 fragments. Feeding a virus 7 ejected masses causes it to split (spawn a new virus in the direction of the last mass).
-- **Mass decay**: Every 5 ticks, cells above `DECAY_THRESHOLD` (200) mass lose `mass * DECAY_RATE * 5.0` (DECAY_RATE=0.0002).
+- **Cell push-apart**: Same-player cells that cannot merge yet push each other apart to prevent stacking. Overlap * 0.4 push magnitude. Cells in launch phase are skipped. Coincident cells pushed along a deterministic axis derived from `cell.id.wrapping_mul(7) * 0.01`.
+- **Viruses**: Green spiked circles with mass 100. Cells larger than a virus that touch it explode into up to 8 fragments. Feeding a virus 7 ejected masses causes it to split (spawn a new virus in the direction of the last mass, offset 100 units). New virus position clamped to 50..MAP-50.
+- **Mass decay**: Every 5 ticks (offset `tick % 5 == 0`), cells above `DECAY_THRESHOLD` (200) mass lose `mass * DECAY_RATE * 5.0` (DECAY_RATE=0.0002). The *5.0 compensates for running every 5th tick.
 - **Radius formula**: `sqrt(mass) * RADIUS_FACTOR` (RADIUS_FACTOR=5.0).
-- **Speed formula**: `BASE_SPEED * mass^SPEED_EXPONENT` (BASE_SPEED=6.6, SPEED_EXPONENT=-0.15). Movement is also throttled by `min(distance_to_target / CURSOR_DISTANCE, 1.0)` so cells slow down when near the target point.
+- **Speed formula**: `BASE_SPEED * mass^SPEED_EXPONENT` (BASE_SPEED=6.6, SPEED_EXPONENT=-0.15).
 
 ### Death and Spectating
 
 When all of a player's cells are eaten:
 1. Player is marked dead (`death_tick` set to current tick) but stays in `world.players`.
-2. Server sends `!dead:<player_id>` on the reliable stream.
-3. Dead player's camera follows the killer's view (`spectate_target` updated each tick from killer's center_of_mass/zoom).
-4. After `SPECTATE_TICKS` (200 = 10s), the player entry is fully removed from the world.
-5. Client shows the death screen after `SPECTATE_DURATION` (10000ms) on its own timer.
-6. "Play Again" sends `!respawn\n` on the reliable stream. Server either resets the existing player entry or re-inserts if expired.
+2. Server captures killer's camera position BEFORE cell removal (important for chain-eat scenarios).
+3. Server sends `!dead:<player_id>` on the reliable stream (via broadcast).
+4. Dead player's camera follows the killer's view (`spectate_cam` updated each tick from killer's center_of_mass/zoom).
+5. After `SPECTATE_TICKS` (100 = 5s), the player entry is fully removed from the world.
+6. Client shows the death screen after `SPECTATE_DURATION` (5000ms) on its own timer.
+7. "Play Again" sends `!respawn\n` on the reliable stream. Server either resets the existing player entry or re-inserts if expired.
 
 ### Bots
 
@@ -81,7 +82,7 @@ The room maintains at least `MIN_PLAYERS` (40) entities. Bots fill empty slots.
 
 **Bot names**: "Munch", "Blob", "NomNom", "Chomper", "Jelly", "Dot", "Splat", "Goober", "Nibble", "Morsel", "Snack", "Gulp", "Bloop", "Ooze", "Wiggles"
 
-**Starting mass**: Random 10..500.
+**Starting mass**: Random 10..500 (`START_MASS + rand_f32() * 490.0`).
 
 **Spawn location**: Random position within map bounds (same as human players).
 
@@ -94,14 +95,18 @@ The room maintains at least `MIN_PLAYERS` (40) entities. Bots fill empty slots.
 | 2: Opportunist | 1.2 | 300 | 250 | 1.3 | true | 0.08 | 200 | 40 | 80 | 0.02 | 0.0 |
 | 3: Coward | 1.0 | 500 | 80 | 1.1 | false | 0.0 | 250 | 100 | 200 | 0.0 | 0.6 |
 
+Personality roll: `if roll < 0.35 { 0 } else if roll < 0.50 { 1 } else if roll < 0.85 { 2 } else { 3 }`
+
 **AI evaluation**: Every 5 ticks (`ai_cooldown`). Hunters hold direction for 10 ticks when chasing. Priority order:
 1. **Flee** from nearby cells larger than self by `flee_ratio`, within `flee_range`. Direction is sum of inverse vectors away from threats.
-2. **Chase** smaller nearby cells within `chase_range` where self is larger by `chase_ratio`. May split if close enough (based on `split_chance`).
+2. **Chase** smaller nearby cells within `chase_range` where self is larger by `chase_ratio`. May split if close enough (distance < SPLIT_LAUNCH_SPEED * SPLIT_LAUNCH_TICKS * 2.0, based on `split_chance`).
 3. **Random eject** (Opportunist only, when mass > 200).
 4. **Seek nearest pellet** within `pellet_range`.
 5. **Wander** in a random direction. Cowards bias toward edges. Hunters and Opportunists spontaneously split 1% of ticks while wandering.
 
-**Bot cleanup**: When total alive players exceeds MIN_PLAYERS, the smallest bot is removed.
+**Bot cleanup**: When total alive players exceeds MIN_PLAYERS, the smallest bot is removed (by total_mass).
+
+**Bot name broadcast**: When a bot spawns, `!name:<bot_id>:<bot_name>` is sent via the event broadcast.
 
 ---
 
@@ -112,10 +117,16 @@ The room maintains at least `MIN_PLAYERS` (40) entities. Bots fill empty slots.
 ```rust
 static NEXT_ID: AtomicU64         // monotonic player ID counter
 static NEXT_GENERATION: AtomicU64 // monotonic connection generation
-static NEXT_CELL_ID: AtomicU64    // monotonic cell ID (wraps to u16)
-static NEXT_PELLET_ID: AtomicU64  // monotonic pellet ID (wraps to u16)
+static NEXT_CELL_ID: AtomicU64    // monotonic cell ID (wraps to u16 via & 0xFFFF)
+static NEXT_PELLET_ID: AtomicU64  // monotonic pellet ID (wraps to u16 via & 0xFFFF)
+static BYTES_SENT: AtomicU64      // cumulative bytes sent (all connections)
+static BYTES_RECV: AtomicU64      // cumulative bytes received (all connections)
 static TICK_LOG: OnceLock<TickLog> // ring buffer for /debug dashboard
 ```
+
+### Bandwidth Tracking
+
+Two global `AtomicU64` counters (`BYTES_SENT`, `BYTES_RECV`) track cumulative bytes across all connections. Incremented on every datagram send/receive, stream write/read. Values are sampled per tick into the TickLog for the bandwidth chart on the debug dashboard.
 
 ### Data Structures
 
@@ -193,6 +204,29 @@ type Rooms = Arc<RwLock<HashMap<String, Arc<Room>>>>;
 type Sessions = Arc<RwLock<HashMap<String, Session>>>;
 ```
 
+### Tick Profiling (Debug Dashboard)
+
+```rust
+struct TickSample {
+    tick: u32,
+    duration_us: u32,
+    players: u16,
+    cells: u16,
+    ejected: u16,
+    mem_kb: u32,
+    wall_ms: u64,       // milliseconds since server start
+    bytes_sent: u64,     // cumulative bytes sent at this tick
+    bytes_recv: u64,     // cumulative bytes received at this tick
+}
+
+struct TickLog {
+    samples: Mutex<Vec<TickSample>>,
+    start: std::time::Instant,
+}
+```
+
+Ring buffer capacity: `TICK_LOG_CAP` = 1200 (60 seconds at 20Hz). When full, drains excess from the front. The `to_json()` method serializes as a JSON array of arrays: `[[tick, duration_us, players, cells, ejected, mem_kb, wall_ms, bytes_sent, bytes_recv], ...]`.
+
 ### Spatial Grids
 
 Two spatial hash grids with cell size `GRID_SIZE` = 200:
@@ -202,71 +236,97 @@ Two spatial hash grids with cell size `GRID_SIZE` = 200:
 
 Key function: `fn key(x: f32, y: f32) -> (i32, i32)` = `((x / GRID_SIZE) as i32, (y / GRID_SIZE) as i32)`
 
+Both grids are rebuilt from scratch each tick (not persistent). The PelletGrid reuses `SpatialGrid::key()`.
+
+### Position Quantization Functions
+
+```rust
+// Quantize position offset to i16 (1/4 game-unit precision, +/-8191 range)
+fn quantize_pos(offset: f32) -> i16 {
+    (offset * 4.0).clamp(-32767.0, 32767.0) as i16
+}
+
+// Quantize radius to u8 (0-255 maps to 0-255 game units, clamped)
+fn quantize_radius(r: f32) -> u8 {
+    r.clamp(0.0, 255.0) as u8
+}
+```
+
+On the client, positions are decoded as: `cam_x + dx_i16 / 4.0`. Radius is used directly as the u8 value (integer game units).
+
 ### Tick Loop (20 Hz)
 
-The tick loop runs in a dedicated `tokio::spawn` task. It sleeps for `TICK_MS/2` (25ms), computes elapsed time, and catches up to `max_catch_up=3` ticks. Each tick calls `tick_room()` for every room.
+The tick loop runs in a dedicated `tokio::spawn` task. It sleeps for `TICK_MS/2` (25ms), computes elapsed time, and catches up to `max_catch_up=3` ticks. Each tick calls `tick_room()` for every room. After each tick, measures duration and logs to TickLog.
 
 **`tick_room()` steps in exact order:**
 
-1. **Process inputs + move cells**: For each player, compute target point from center_of_mass + direction * CURSOR_DISTANCE. Move each cell toward target with mass-dependent speed. Launching cells ignore input and decelerate. Clamp to map bounds. Process edge-triggered split (actions bit 0). Process level-triggered eject (actions bit 1, with cooldown). Clear split flag after processing.
+1. **Process inputs + move cells**: For each player, compute target point from center_of_mass + direction * CURSOR_DISTANCE. Move each cell toward target with mass-dependent speed. Launching cells ignore input and decelerate (`speed = SPLIT_LAUNCH_SPEED * launch_ticks / SPLIT_LAUNCH_TICKS`). Clamp to map bounds. Decrement merge_timer. Process edge-triggered split (actions bit 0): sort cells descending by mass, split each eligible cell up to MAX_CELLS. Process level-triggered eject (actions bit 1, with cooldown): find largest cell with enough mass. Clear split flag after processing (`prev_actions &= !1u8`).
 
-2. **Push apart same-player cells**: For each pair of same-player cells where at least one has merge_timer > 0 and neither is launching, push apart if overlapping. Overlap * 0.4 push factor. Coincident cells use deterministic axis from `cell.id.wrapping_mul(7) * 0.01`. Re-clamp to bounds.
+2. **Add new cells from splits** to their players. Extend world.ejected with new ejected mass.
 
-3. **Merge same-player cells**: Both timers must be 0, both masses > 0.1, and distance < sum of radii. Larger absorbs smaller (set to mass 0.0). Retain cells with mass > 0.1.
+3. **Push apart same-player cells**: For each pair of same-player cells where at least one has merge_timer > 0 and neither is launching, push apart if overlapping. Overlap * 0.4 push factor. Coincident cells use deterministic axis from `cell.id.wrapping_mul(7) * 0.01`. Re-clamp to bounds.
 
-4. **Build spatial grid** for player cells.
+4. **Merge same-player cells**: Both timers must be 0, both masses > 0.1, and distance_sq < (sum of radii)^2. Larger absorbs smaller (set to mass 0.0). Retain cells with mass > 0.1.
 
-5. **Player eating player**: Using spatial grid, find cross-player cell pairs where eater radius > victim radius * EAT_RATIO and distance < eater_radius - victim_radius * EAT_OVERLAP. Transfer mass. Remove eaten cells. Mark players with no cells as dead (set death_tick, spectate_target, spectate_cam). Send kill events on broadcast. Send `!dead:<id>` events. Update spectate cameras for all dead players. Remove players dead longer than SPECTATE_TICKS.
+5. **Build spatial grid** for player cells.
 
-6. **Pellet consumption**: Build PelletGrid. Check player cells against nearby pellets. Eat if distance < cell_radius + PELLET_RADIUS. Broadcast `!pellet:eat:<id>` events. Remove eaten pellets.
+6. **Player eating player**: Using spatial grid, find cross-player cell pairs where eater radius > victim radius * EAT_RATIO and distance < eater_radius - victim_radius * EAT_OVERLAP. Capture killer positions BEFORE removing cells. Transfer mass. Remove eaten cells. Mark players with no cells as dead (set death_tick, spectate_target, spectate_cam from pre-captured killer positions). Send kill events (`!event:eat:`) and death events (`!dead:`) on broadcast. Update spectate cameras for all dead players each tick. Remove players dead longer than SPECTATE_TICKS.
 
-7. **Ejected mass consumption**: Player cells eat stopped ejected mass (boost_ticks == 0) if cell radius > ejected radius * EAT_RATIO and distance < sum of radii.
+7. **Pellet consumption**: Build PelletGrid. Check player cells against nearby pellets. Eat if distance_sq < (cell_radius + PELLET_RADIUS)^2. Broadcast `!pellet:eat:<id>` events. Remove eaten pellets.
 
-8. **Virus interaction**: Moving ejected mass (boost_ticks > 0) feeds viruses on contact. After 7 feedings, virus spawns a new virus in the ejected mass direction (offset 100 units). Player cells larger than virus radius that touch a virus explode: largest cell splits into up to 8 fragments (min(MAX_CELLS - current, 8)). Fragments launch radially with `SPLIT_LAUNCH_TICKS` and `MERGE_DELAY_TICKS`. Consumed viruses are removed.
+8. **Ejected mass consumption**: Player cells eat stopped ejected mass (boost_ticks == 0) if cell radius > ejected radius * EAT_RATIO and distance_sq < (sum of radii)^2.
 
-9. **Move ejected mass**: Decelerating motion: `x += vx * (boost_ticks / EJECT_DECEL_TICKS)`. Clamp to map bounds.
+9. **Virus interaction**: Moving ejected mass (boost_ticks > 0) feeds viruses on contact. After 7 feedings, virus spawns a new virus in the ejected mass direction (offset 100 units, clamped 50..MAP-50). Player cells larger than virus radius that touch a virus explode: largest cell splits into up to 8 fragments (min(MAX_CELLS - current, 8)). Fragments launch radially with `SPLIT_LAUNCH_TICKS` and `MERGE_DELAY_TICKS`. Each fragment gets mass = `original_mass / (fragment_count + 1)`. Consumed viruses are removed.
 
-10. **Mass decay** (every 5 ticks): Cells above DECAY_THRESHOLD lose `mass * DECAY_RATE * 5.0`.
+10. **Move ejected mass**: Decelerating motion: `x += vx * (boost_ticks / EJECT_DECEL_TICKS)`. Decrement boost_ticks. Clamp to map bounds.
 
-11. **Respawn pellets** (every 5 ticks, offset `tick % 5 == 2`): Refill to PELLET_COUNT (1000). Broadcast `!pellet:spawn:<id>:<x>:<y>:<color>` for each.
+11. **Mass decay** (every 5 ticks, offset `tick % 5 == 0`): Cells above DECAY_THRESHOLD lose `mass * DECAY_RATE * 5.0`.
 
-12. **Respawn viruses** (every 10 ticks, offset `tick % 10 == 4`): Refill to VIRUS_COUNT (30).
+12. **Respawn pellets** (every 5 ticks, offset `tick % 5 == 2`): Refill to PELLET_COUNT (1000). Broadcast `!pellet:spawn:<id>:<x as i32>:<y as i32>:<color>` for each.
 
-13. **Bot lifecycle**: Spawn bots to maintain MIN_PLAYERS (40) alive entities. Remove excess bots (smallest first) when humans push count over.
+13. **Respawn viruses** (every 10 ticks, offset `tick % 10 == 4`): Refill to VIRUS_COUNT (30).
 
-14. **Bot AI**: Compute target direction and actions for each bot (see Bot section above).
+14. **Bot lifecycle**: Spawn bots to maintain MIN_PLAYERS (40) alive entities. Remove excess bots (smallest by total_mass) when humans push count over.
 
-15. **Build leaderboard** (every 5 ticks, offset `tick % 5 == 3`): Top 10 by total mass.
+15. **Bot AI**: Compute target direction and actions for each bot (see Bot section above).
 
-16. **Build per-client snapshots**: For each client, determine camera position (alive: center_of_mass; dead: killer's camera with capped viewport). Visibility-filter entities within viewport radius. Apply occlusion culling (skip small entities behind own large cells). Pack binary snapshot into reusable `Vec<u8>` buffer. Send via watch channel.
+16. **Build leaderboard** (every 5 ticks, offset `tick % 5 == 3`): Top 10 by total mass. Sent via reliable broadcast as `!leaders:<id_u16>:<mass_u32>;...`.
+
+17. **Broadcast server stats** (every 10 ticks, offset `tick % 10 == 0`): `!stats:<tick_us>:<player_count>:<budget_bps>:<mem_kb>:<peak_us>:<total_cells>:<ejected_count>:<client_count>`. Budget BPS = `(tick_us * 10000 / 50000).min(65535)`. Client count = non-bot clients only.
+
+18. **Broadcast viruses** (every 20 ticks = 1s, offset `tick % 20 == 5`): `!viruses:<x as i32>:<y as i32>;...`.
+
+19. **Build per-client datagram snapshots**: Quantized positions with hard MTU budget. Ejected mass included only on even ticks (staggered). See section 5.3 for full binary format.
 
 ### Connection Handling (`handle_client()`)
 
 1. Accept WebTransport connection, accept bidirectional stream.
-2. Read first line. If `!reconnect:<token>`, look up session and restore. Otherwise parse `!room:<name>:<player_name>`.
+2. Read first line (with 4096-byte read buffer, MAX_STREAM_BUFFER cap on leftover). If `!reconnect:<token>`, look up session and restore. Otherwise parse `!room:<name>:<player_name>`.
 3. Sanitize names (strip `:`, `;`, `\n`, `\r`; cap lengths).
 4. Create or get room. Insert player into world. Create ClientHandle with watch channel.
 5. Generate session token: `hex(SHA256("{id}:{nanos}")[..16])`.
 6. Send `!id:<id>:<token>\n`.
-7. Send bulk pellet data: `!pellets:id:x:y:color;id:x:y:color;...\n`.
+7. Send bulk pellet data: `!pellets:id:x:y:color;id:x:y:color;...\n` (positions as `{:.0}` for integer formatting).
 8. Send all current player names: `!name:<id>:<name>\n` per player.
-9. Broadcast own name to room.
-10. Spawn event forwarder task (relays broadcast events to bidi stream, except own messages).
-11. Spawn datagram reader task.
-12. Spawn datagram writer task.
-13. Run chat read loop on main task.
-14. On disconnect, mark session with `disconnected_tick` (grace period starts). Abort reader/writer tasks.
+9. Broadcast own name to room via event_tx.
+10. Subscribe to snap_tx watch channel.
+11. Spawn event forwarder task (relays broadcast events to bidi stream, except own messages where `sid == id`).
+12. Spawn datagram reader task.
+13. Spawn datagram writer task.
+14. Run chat read loop on main task (handles `!respawn`, chat messages, rate limiting).
+15. On disconnect, mark session with `disconnected_tick` only if generation matches. Abort reader/writer tasks.
 
 ### Reconnection
 
 - Client sends `!reconnect:<token>\n` as first stream message.
 - Server looks up session by token. If found and grace period not expired, restores player ID and room.
 - Reconnected player's cells are merged into a single cell (center of mass, total mass).
+- A fresh ClientHandle and generation are created.
 - Grace period: `RECONNECT_GRACE_TICKS` (600 = 30s) after disconnect, player is removed from world.
 
 ### Client Timeout
 
-`reap_stale_clients()` runs after each tick. Clients whose `last_active_tick` is older than `CLIENT_TIMEOUT_TICKS` (200 = 10s) are removed from the clients map (triggering grace period). Sessions whose grace period exceeds `RECONNECT_GRACE_TICKS` are fully purged.
+`reap_stale_clients()` runs after each tick. Clients whose `last_active_tick` is older than `CLIENT_TIMEOUT_TICKS` (200 = 10s) are removed from the clients map. Sessions for those clients get `disconnected_tick` set. Sessions whose grace period exceeds `RECONNECT_GRACE_TICKS` are fully purged (player removed from world, session removed, `!event:leave:` broadcast).
 
 ### Rate Limiting
 
@@ -300,10 +360,6 @@ fn process_rss_kb() -> u32 {
 }
 ```
 
-### Tick Profiling (Debug Dashboard)
-
-`TickLog` ring buffer (capacity 1200 = 60s at 20Hz) stores per-tick samples: `[tick, duration_us, players, cells, ejected, mem_kb, wall_ms]`. Exposed via `/debug/data` as JSON array of arrays. The `/debug` page renders tick duration charts, entity count charts, spike detection, and live stats using inline HTML/JS/Canvas.
-
 ### Custom base64 Encoder
 
 No external base64 crate. Manual 3-byte-to-4-char encoding with standard alphabet and `=` padding. Used only for PEM file generation.
@@ -313,7 +369,10 @@ No external base64 crate. Manual 3-byte-to-4-char encoding with standard alphabe
 - `axum-server` with `tls-rustls` feature.
 - Same self-signed cert as QUIC endpoint.
 - Cert/key written to `$TMPDIR/wt-cert.pem` and `$TMPDIR/wt-key.pem` as PEM files.
-- Routes: `/` serves index.html (with `__CERT_HASH__` and `__WT_PORT__` replaced), `/debug` serves debug dashboard HTML, `/debug/data` serves tick log JSON.
+- Routes:
+  - `/` serves index.html (with `__CERT_HASH__` and `__WT_PORT__` replaced)
+  - `/debug` serves debug dashboard HTML (embedded as `const DEBUG_HTML: &str` in main.rs)
+  - `/debug/data` serves tick log JSON (Content-Type: application/json)
 - `rustls::crypto::ring::default_provider().install_default()` called first in main.
 
 ### Locking Order
@@ -325,7 +384,7 @@ Always lock `world` before `clients`. Never reversed. This prevents deadlock.
 Per connected client (4 concurrent tasks):
 - **dgram_reader** (spawned): Receive input datagrams, update World, rate-limit.
 - **dgram_writer** (spawned): Watch channel rx.changed() -> send latest snapshot datagram.
-- **event_forwarder** (spawned): Broadcast rx -> write to bidi stream write half.
+- **event_forwarder** (spawned): Broadcast rx -> write to bidi stream write half. Filters `sid != id`.
 - **main task**: Bidi stream read loop (chat, respawn, disconnect cleanup).
 
 ---
@@ -371,8 +430,16 @@ const DECAY_RATE: f32 = 0.0002;
 
 const GRID_SIZE: f32 = 200.0;               // spatial hash grid cell size
 
+// Snapshot entity type tags
+const ENTITY_END: u8 = 0;
+const ENTITY_PLAYER_CELL: u8 = 1;           // 10 bytes: [u16 owner, u16 cell_id, i16 dx, i16 dy, u8 radius_q, u8 color]
+const ENTITY_EJECTED: u8 = 4;               // 6 bytes: [i16 dx, i16 dy, u8 radius_q, u8 color]
+const ENTITY_SELF_STATE: u8 = 7;            // 8 bytes: [u16 id, u32 last_input_seq, u16 cell_count]
+
+const SNAP_MTU_BUDGET: usize = 1150;        // hard cap: leave room for QUIC/UDP overhead
+
 const CLIENT_TIMEOUT_TICKS: u32 = 200;      // 10 seconds
-const SPECTATE_TICKS: u32 = 200;             // 10 seconds dead player stays in world
+const SPECTATE_TICKS: u32 = 100;             // 5 seconds dead player stays in world
 const RECONNECT_GRACE_TICKS: u32 = 600;     // 30 seconds
 const MAX_DGRAMS_PER_SEC: u32 = 60;
 const MAX_INPUT_REDUNDANCY: usize = 10;
@@ -389,17 +456,7 @@ const MIN_PLAYERS: usize = 40;              // bot target count
 const TICK_LOG_CAP: usize = 1200;           // 60 seconds of samples
 ```
 
-### Snapshot Entity Type Tags
-
-```rust
-const ENTITY_END: u8 = 0;
-const ENTITY_PLAYER_CELL: u8 = 1;   // 19 bytes per entity
-const ENTITY_EJECTED: u8 = 4;       // 13 bytes per entity
-const ENTITY_VIRUS: u8 = 5;         // 8 bytes per entity
-const ENTITY_LEADERBOARD: u8 = 6;   // 6 bytes per entity
-const ENTITY_SELF_STATE: u8 = 7;    // 8 bytes (always 1 entry)
-const ENTITY_SERVER_STATS: u8 = 8;  // 22 bytes (always 1 entry, every 10 ticks)
-```
+**Important**: Entity types 2, 3, 5, 6, 8 are NOT used. Leaderboard (was 6), server stats (was 8), and viruses (was 5) have been moved to the reliable bidirectional stream as text messages. This dramatically reduces datagram size.
 
 ---
 
@@ -422,7 +479,7 @@ Browser                                     Server
   |-- "!room:default:MyName\n" ----------->   | get_or_create_room(), insert Player
   |<-- "!id:0:abcdef123456\n" -----------     | assign ID + session token
   |<-- "!pellets:0:123:456:3;1:789:..." --    | bulk pellet data
-  |<-- "!name:0:MyName\n" ----------------    | name announcements
+  |<-- "!name:0:MyName\n" ----------------    | name announcements for all players
 ```
 
 ### 5.2 Client -> Server Datagrams (unreliable, 20 Hz)
@@ -441,9 +498,9 @@ per input x count (3 bytes each):
 
 Total size: `9 + count * 3` bytes. The server uses only the **last** input in the redundancy buffer (index `count-1`). The redundancy is for packet loss recovery (client sends last N inputs each datagram).
 
-### 5.3 Server -> Client Datagrams (unreliable, per tick)
+### 5.3 Server -> Client Datagrams (unreliable, per tick) -- QUANTIZED FORMAT
 
-**Binary snapshot format** (little-endian throughout):
+**Binary snapshot format** (little-endian throughout, hard-capped at `SNAP_MTU_BUDGET` = 1150 bytes):
 
 ```
 HEADER (16 bytes):
@@ -465,56 +522,55 @@ TERMINATOR:
 
 **Entity block types:**
 
-Type 1 - PLAYER_CELL (19 bytes each):
+Type 7 - SELF_STATE (8 bytes, always exactly 1 entry, always included first):
 ```
-  [u16 owner_id]        // player ID (u64 truncated to u16)
-  [u16 cell_id]         // unique cell ID
-  [f32 x]
-  [f32 y]
-  [f32 radius]
-  [u8  color]           // color index 0..11
-```
-
-Type 4 - EJECTED (13 bytes each):
-```
-  [f32 x]
-  [f32 y]
-  [f32 radius]
-  [u8  color]
-```
-
-Type 5 - VIRUS (8 bytes each):
-```
-  [f32 x]
-  [f32 y]
-```
-
-Type 6 - LEADERBOARD (6 bytes each, included every 5 ticks):
-```
-  [u16 player_id]
-  [f32 total_mass]
-```
-
-Type 7 - SELF_STATE (8 bytes, always exactly 1 entry):
-```
-  [u16 player_id]       // this client's ID
+  [u16 player_id]       // this client's ID (u64 truncated to u16)
   [u32 last_input_seq]  // last confirmed input sequence
   [u16 cell_count]      // 0 = dead
 ```
 
-Type 8 - SERVER_STATS (22 bytes, every 10 ticks):
+Type 1 - PLAYER_CELL (10 bytes each, quantized):
 ```
-  [u32 tick_us]          // smoothed tick duration in microseconds
-  [u16 player_count]     // total players in room
-  [u16 budget_bps]       // tick budget in basis points (10000 = 100%)
-  [u32 mem_kb]           // process RSS in KB (Linux only)
-  [u32 peak_tick_us]     // peak tick since last stats
-  [u16 cell_count]       // total cells across all players
-  [u16 ejected_count]    // ejected mass count
-  [u16 client_count]     // connected (non-bot) clients
+  [u16 owner_id]        // player ID (u64 truncated to u16)
+  [u16 cell_id]         // unique cell ID
+  [i16 dx]              // quantized X offset from camera: (x - cam_x) * 4
+  [i16 dy]              // quantized Y offset from camera: (y - cam_y) * 4
+  [u8  radius]          // quantized radius (integer game units, 0-255)
+  [u8  color]           // color index 0..11
 ```
 
-Budget BPS formula: `(tick_us * 10000 / 50000).min(65535)`
+Type 4 - EJECTED (6 bytes each, quantized, only on even ticks):
+```
+  [i16 dx]              // quantized X offset from camera: (x - cam_x) * 4
+  [i16 dy]              // quantized Y offset from camera: (y - cam_y) * 4
+  [u8  radius]          // quantized radius
+  [u8  color]           // color index
+```
+
+**Quantization details:**
+- Position offsets: `(world_pos - camera_center) * 4.0`, clamped to i16 range (-32767..32767). This gives 0.25 game-unit precision with a range of +/-8191.75 units from camera center.
+- Radius: `radius.clamp(0.0, 255.0) as u8`. Integer game units, sufficient for cells up to 255 units radius (mass ~2601).
+- Client decodes: `world_x = cam_x + dx_i16 / 4.0`, `world_y = cam_y + dy_i16 / 4.0`, `radius = u8 value directly`.
+- Client recovers mass from radius: `mass = radius^2 / (RADIUS_FACTOR^2)` = `radius^2 / 25.0`.
+
+**MTU budget enforcement:**
+- `SNAP_MTU_BUDGET` = 1150 bytes. Before writing each entity, the server checks `snap_buf.len() + entity_size + 1 > SNAP_MTU_BUDGET` (the +1 is for the END tag). If exceeded, remaining entities are silently dropped.
+- This prevents QUIC datagram fragmentation and keeps packets within typical MTU limits.
+
+**Priority culling:**
+- Player cells are sorted by priority: own cells first (always included), then by ascending distance from camera.
+- Ejected mass is sorted by ascending distance from camera.
+- When the MTU budget is exhausted, far-away entities are the first to be dropped.
+
+**Ejected mass staggering:**
+- Ejected mass is only included in snapshots on even ticks (`tick % 2 == 0`). This halves the bandwidth for ejected mass.
+- The client holds the last received ejected mass data between ticks.
+
+**What is NOT in datagram snapshots (moved to reliable stream):**
+- Viruses (sent via `!viruses:` every 20 ticks)
+- Leaderboard (sent via `!leaders:` every 5 ticks)
+- Server stats (sent via `!stats:` every 10 ticks)
+- Pellets (sent via `!pellets:` on join, `!pellet:spawn:` and `!pellet:eat:` incrementally)
 
 ### 5.4 Reliable Bidirectional Stream
 
@@ -535,20 +591,24 @@ All messages are UTF-8 text lines terminated by `\n`.
 - `!event:eat:<eater_name>:<victim_name>\n` -- kill event
 - `!event:leave:<name>\n` -- player left
 - `!dead:<player_id>\n` -- player died (reliable death notification)
+- `!leaders:<id_u16>:<mass_u32>;...\n` -- top 10 leaderboard (every 5 ticks)
+- `!stats:<tick_us>:<player_count>:<budget_bps>:<mem_kb>:<peak_us>:<cells>:<ejected>:<clients>\n` -- server stats (every 10 ticks)
+- `!viruses:<x_i32>:<y_i32>;...\n` -- all virus positions (every 20 ticks = 1s)
 - `!error:room_full\n` -- room creation denied
 - `!error:server_full\n` -- server at capacity
 - `!error:invalid_token\n` -- reconnect token not found
 - `<name>: <text>\n` -- chat message from another player
 
-**Event forwarder filtering**: Each client's forwarder only relays messages where `sender_id != self_id`. Kill events and system messages use sender_id = `u64::MAX`.
+**Event forwarder filtering**: Each client's forwarder only relays messages where `sender_id != self_id`. Kill events, system messages, leaderboard, stats, and virus updates use sender_id = `u64::MAX`.
 
 ### 5.5 Snapshot Viewport Filtering
 
 For each client, the server computes a viewport:
 - **Alive**: camera = center_of_mass, zoom = `(64.0 / total_mass).min(1.0).powf(0.4).clamp(0.05, 1.0)`, viewport_radius = `(1200.0 / zoom).max(600.0)`.
-- **Dead spectating**: camera follows killer. Zoom capped to min 0.3. Viewport radius capped to min(800, 1200/zoom).
+- **Dead spectating**: camera follows killer. If killer exists, zoom = `killer.zoom().max(0.3)`, viewport radius = `(1200.0 / zoom).max(600.0).min(800.0)`. If killer gone, uses last known spectate_cam with viewport 800.
+- **No player found**: defaults to map center, zoom 0.5, viewport 1200.
 
-Only entities within viewport_radius of the camera center are included. Additionally, small entities occluded by the client's own large cells (radius > 30) are skipped: `dx*dx + dy*dy < (own_r - entity_r)^2 && own_r > entity_r * 2.0`.
+Only entities within viewport_radius_squared of the camera center are included.
 
 ---
 
@@ -574,10 +634,10 @@ Only entities within viewport_radius of the camera center are included. Addition
 ### 6.2 CSS
 
 - Full-viewport canvas, `position: absolute; inset: 0`.
-- Dark mode via `body.dark` class, toggling lobby background (#1a1a2e), input styling, grid color.
+- Dark mode via `body.dark` class, toggling lobby background (#1a1a2e), input styling (#2a2a3e), grid color.
 - Lobby centered flexbox with green (#4CAF50) button.
-- Death screen semi-transparent black overlay.
-- Status bar at bottom center with error state (red text).
+- Death screen semi-transparent black overlay (`rgba(0,0,0,0.6)`).
+- Status bar at bottom center with error state (red text via `.error` class).
 - Theme preference persisted in `localStorage("darkMode")`.
 
 ### 6.3 Client Constants
@@ -602,12 +662,15 @@ const PELLET_COLORS = [            // 8 colors for pellets
   "#00ffff","#0077ff","#ff00ff","#ff0077"
 ];
 
+// Entity type tags (must match server)
+const E_END = 0, E_CELL = 1, E_EJECTED = 4, E_SELF = 7;
+
 const WOBBLE_POINTS = 30;          // boundary points for jelly effect
 const WOBBLE_AMP = 0.06;           // max displacement as fraction of radius
 const WOBBLE_MIN_SCREEN_R = 12;    // fall back to arc() below this
 const SMOOTH_HALFLIFE_MS = 60;     // frame-rate-independent smoothing halflife
 
-const SPECTATE_DURATION = 10000;   // ms to spectate before death screen
+const SPECTATE_DURATION = 5000;    // ms to spectate before death screen
 const KILL_FEED_MAX = 5;
 const KILL_FEED_DURATION = 4000;   // ms
 
@@ -632,8 +695,9 @@ const interpBuffer = [];            // snapshot ring buffer (cap 30)
 let smoothRtt = 0, smoothInterval = TICK_MS, smoothJitter = 0;
 let interpDelay = 100, clockOffset = null;
 let lastProcessedTick = 0, packetCount = 0, lostPackets = 0;
-let leaderboard = [];               // [{id, mass}]
-let serverStats = {...};             // from ENTITY_SERVER_STATS
+let leaderboard = [];               // [{id, mass}] (from reliable stream)
+let serverStats = {tickUs:0, players:0, budgetPct:0, memKb:0, peakUs:0, cells:0, ejected:0, clients:0};
+let reliableViruses = [];           // [{x, y}] (from reliable stream, every ~1s)
 
 const killFeed = [];                 // [{text, color, time}]
 let selfState = null;                // {id, lastInputSeq, cellCount}
@@ -643,6 +707,10 @@ const inputSendTimes = new Map();    // seq -> performance.now()
 
 const cellVisuals = new Map();       // cellId -> {x, y, radius, color, owner, tx, ty, tr, lastSeen}
 const wobblePhases = new Map();      // cellId -> Float32Array(WOBBLE_POINTS * 3)
+const recentInputs = [];             // [{dirX, dirY, actions}] for input redundancy
+
+let dgWriter = null, clientTickHandle = null;
+let streamWriter = null, activeTransport = null;
 ```
 
 ### 6.5 Input System
@@ -652,12 +720,14 @@ const wobblePhases = new Map();      // cellId -> Float32Array(WOBBLE_POINTS * 3
 **Keyboard**:
 - Space: sets `actionFlags |= 1` (edge-triggered, cleared after each send)
 - W: sets `ejectHeld = true` on keydown, false on keyup (level-triggered)
+- Both skip when `e.target.tagName === "INPUT"` (lobby fields).
 
 **Touch** (detected via `'ontouchstart' in window`):
 - Split button: bottom-left circle (radius 40px). Touch fires `actionFlags |= 1`.
 - Eject button: bottom-right circle. Touch sets `ejectHeld = true`, release unsets.
-- Movement: first non-button touch, screen offset from center to direction. 30px deadzone.
-- All touch events call `preventDefault()`.
+- Movement: first non-button touch, screen offset from center to direction. 30px deadzone (larger than mouse).
+- All touch events call `preventDefault()` with `{ passive: false }`.
+- Hit detection includes +10px tolerance: `dx*dx + dy*dy < (TOUCH_BTN_R + 10)^2`.
 
 **Input sending** (20 Hz setInterval):
 1. Increment `inputSeq`.
@@ -671,23 +741,28 @@ const wobblePhases = new Map();      // cellId -> Float32Array(WOBBLE_POINTS * 3
 
 ### 6.6 Snapshot Processing
 
-**`parseSnapshot(raw)`**: Reads the tagged entity block format. Returns `{tick, camX, camY, zoom, cells[], ejected[], viruses[], leaders[], self_state}`.
+**`parseSnapshot(raw)`**: Reads the tagged entity block format with quantized positions. Returns `{tick, camX, camY, zoom, cells[], ejected[], self_state}`.
+
+Decoding for each entity type:
+- Cells: `x = camX + dx_i16 / 4`, `y = camY + dy_i16 / 4`, radius = u8 directly
+- Ejected: same decoding as cells but no owner/cellId
+- Self-state: `{id, lastInputSeq, cellCount}`
+- Unknown types: skip `count * perEntity` bytes (forward compatibility)
 
 **`onSnapshot(raw)`**:
 1. Parse snapshot.
 2. Skip if tick <= lastProcessedTick (stale).
-3. Update cellVisuals for other players' cells (exponential smoothing targets).
-4. Remove cells not seen for 500ms.
+3. Update cellVisuals for other players' cells (set target positions tx/ty/tr for exponential smoothing; new cells snap immediately).
+4. Remove cells not seen for 500ms (delete from cellVisuals and wobblePhases).
 5. Track packet loss from tick gaps.
-6. Update camera targets from server.
-7. Update leaderboard.
-8. **Self-state reconciliation** (if selfState present and myId known):
-   - If server cells exist for our player: set alive=true, rebuild myCells from server state, replay unconfirmed inputs (those with seq > lastInputSeq), compute reconciliation error (old predicted - new reconciled) as decaying offset.
-   - If cellCount == 0: player is dead. Set alive=false, clear myCells, set deathTime.
-9. RTT: EWMA `smoothRtt = smoothRtt * 0.9 + (now - sendTime) * 0.1`.
-10. **Adaptive interpolation delay**: Track snapshot interval jitter. `interpDelay = clamp(smoothInterval + 2*smoothJitter, INTERP_DELAY_MIN, INTERP_DELAY_MAX)`.
-11. **Clock sync**: `clockOffset = EWMA(now - rtt/2 - tick*TICK_MS)` with 0.98/0.02 weighting.
-12. Push to interpBuffer (capped at 30) with server-time timestamp.
+6. Update camera targets from server snapshot header.
+7. **Self-state reconciliation** (if selfState present and myId known):
+   - If server cells exist for our player: set alive=true, save old predicted positions, rebuild myCells from server state (recover mass as `radius^2 / RADIUS_FACTOR^2`), replay unconfirmed inputs (those with seq > lastInputSeq), compute reconciliation error (old predicted - new reconciled) as decaying offset.
+   - If cellCount == 0: player is dead. Set alive=false, clean up wobblePhases for own cells, clear myCells, set deathTime.
+8. RTT: EWMA `smoothRtt = smoothRtt * 0.9 + (now - sendTime) * 0.1`.
+9. **Adaptive interpolation delay**: Track snapshot interval jitter. `interpDelay = clamp(smoothInterval + 2*smoothJitter, INTERP_DELAY_MIN, INTERP_DELAY_MAX)`.
+10. **Clock sync**: `clockOffset = EWMA(now - rtt/2 - tick*TICK_MS)` with 0.98/0.02 weighting.
+11. Push to interpBuffer (capped at 30) with server-time timestamp.
 
 ### 6.7 Interpolation
 
@@ -702,7 +777,7 @@ const wobblePhases = new Map();      // cellId -> Float32Array(WOBBLE_POINTS * 3
 - Compute center of mass.
 - Target = center + normalized_direction * CURSOR_DISTANCE.
 - Per cell: move toward target at `6.6 * mass^-0.15 * min(dist/CURSOR_DISTANCE, 1.0) * scale`.
-- Clamp to map bounds.
+- Clamp to map bounds (using cell radius).
 - `scale` parameter enables fractional-tick prediction for frame-rate independence.
 
 Called in the render loop with `scale = dt / TICK_MS`.
@@ -714,13 +789,13 @@ Called in the render loop with `scale = dt / TICK_MS`.
 **`render()`** via requestAnimationFrame:
 
 1. Compute dt, frame-rate-independent smoothing factors:
-   - cellAlpha: halflife 60ms (for other players' visual smoothing)
-   - camAlpha: halflife 40ms
-   - zoomAlpha: halflife 80ms
+   - cellAlpha: halflife 60ms (for other players' visual smoothing): `1 - pow(0.5, dt / SMOOTH_HALFLIFE_MS)`
+   - camAlpha: halflife 40ms: `1 - pow(0.5, dt / 40)`
+   - zoomAlpha: halflife 80ms: `1 - pow(0.5, dt / 80)`
 
 2. If alive: run frame-rate-independent prediction (`moveCellsToTarget` with dt/TICK_MS scale), decay reconciliation errors, update targetCamX/Y from predicted center of mass.
 
-3. Smooth camera toward target.
+3. Smooth camera toward target using camAlpha/zoomAlpha.
 
 4. Clear canvas (dark: #1a1a2e, light: #f2fbf2).
 
@@ -730,80 +805,105 @@ Called in the render loop with `scale = dt / TICK_MS`.
 
 7. **Draw pellets** (screen space, manually transformed): Skip if screen radius < 0.5 or off-screen. Fixed radius 5, colors from PELLET_COLORS array.
 
-8. **Apply world transform**: translate to center, scale by zoom, translate to camera.
+8. **Apply world transform**: translate to center, scale by zoom, translate to camera. Uses `Math.round(camX * zoom) / zoom` for pixel-snapping.
 
-9. **Draw ejected mass** from latest snapshot. 0.8 alpha. Colored circles.
+9. **Draw ejected mass** from latest snapshot in interpBuffer (staggered: only sent every other tick, hold last). 0.8 alpha. Colored circles using CELL_COLORS.
 
-10. **Draw viruses**: 20-spike star shape, base radius = sqrt(100)*5 = 50, alternating inner/outer (0.85x/1.15x). Green (#33ff33) fill, 0.6 alpha.
+10. **Draw viruses** from `reliableViruses` (updated ~1s via reliable stream): 20-spike star shape, base radius = sqrt(100)*5 = 50, alternating inner/outer (0.85x/1.15x). Green (#33ff33) fill, #20cc20 stroke, 0.6 alpha.
 
 11. **Draw other players' cells** (from cellVisuals with exponential smoothing):
+    - Apply smoothing: `vis.x += (vis.tx - vis.x) * cellAlpha` etc.
     - Sort by radius (small first, painted bottom to top).
     - Draw cell body (wobble if screen radius > 12, otherwise simple circle).
-    - Draw name text (separate pass, only if screen radius > 20). Font size = max(12, radius*0.4). White fill with black stroke outline.
+    - Draw name text (separate pass, only if screen radius > 20). Font size = max(12, radius*0.4). White fill with black stroke outline. Name from nameCache.
 
 12. **Draw own cells** (predicted + error offset):
     - Sort by radius.
     - Draw cell body with wobble.
-    - Draw own name text.
+    - Draw own name text (using myName).
 
 13. Restore canvas transform.
 
 14. **HUD** (screen space):
-    - Kill feed (top left, fades after 4s)
-    - Leaderboard (top right, 200px wide, shows top 10 + self if not in top)
-    - Minimap (bottom right, 150x150px, own position dot)
+    - Kill feed (top left, fades after 4s, max 5 entries)
+    - Leaderboard (top right, 200px wide, shows top 10 + self if not in top 10 with computed rank)
+    - Minimap (bottom right, 150x150px, own position dot with mass-scaled size)
     - Score (bottom center, bold 20px)
-    - Debug HUD (bottom left): FPS, RTT, loss%, interp delay, tick duration, peak, cells, ejected, memory, player count, player ID, debug dashboard link
+    - Debug HUD (bottom left, 190x146px): FPS, RTT, loss%, interp delay, tick duration + budget%, peak tick, cells + ejected count, player count + online count + memory, player ID, clickable "[Debug Dashboard]" link
     - Touch buttons (if touch device)
 
 15. **Spectate timer**: If dead and `now - deathTime > SPECTATE_DURATION`, show death screen.
 
-16. **Snapshot timeout**: If alive, connected, and no snapshots for 3s, force full reconnect.
+16. **Snapshot timeout**: If alive, connected, and no snapshots for 3s, force full reconnect (tears down transport, resets state, calls main() again). Skipped when dead.
 
 ### 6.10 Wobble/Jelly Effect
 
-Each cell gets a persistent set of wobble phases (per cellId). Each of WOBBLE_POINTS (30) boundary points has 3 parameters: phase (random 0..2pi), frequency (1.5..3.5 Hz), amplitude (0.4..1.0 relative).
+Each cell gets a persistent set of wobble phases (per cellId, stored in `wobblePhases` Map). Each of WOBBLE_POINTS (30) boundary points has 3 parameters stored in a Float32Array(90):
+- `phases[i*3]`: phase offset (random 0..2pi)
+- `phases[i*3+1]`: frequency (1.5..3.5 Hz)
+- `phases[i*3+2]`: relative amplitude (0.4..1.0)
 
-Boundary displacement: `amp * radius * WOBBLE_AMP * relativeAmp * sin(time * freq + phase)`.
+Boundary displacement: `amp * relativeAmp * sin(time * freq + phase)` where `amp = radius * WOBBLE_AMP`.
 
-Points connected by quadratic bezier curves through midpoints (smooth closed curve).
+Points connected by quadratic bezier curves through midpoints (smooth closed curve). The curve starts at the midpoint between the last and first boundary points.
 
 Falls back to `ctx.arc()` when screen radius < WOBBLE_MIN_SCREEN_R (12px).
 
-Pre-allocated Float32Array scratch buffers to avoid per-frame GC.
+Pre-allocated Float32Array scratch buffers (`_wobblePx`, `_wobblePy`) of WOBBLE_POINTS length to avoid per-frame GC.
 
 ### 6.11 Cell Rendering
 
 `drawCell(x, y, radius, colorIdx, name, showName, cellId, time)`:
 1. Fill color from CELL_COLORS[colorIdx % 12].
 2. If cellId and screenR > 12: wobble path. Else: simple arc.
-3. Fill + stroke (darkened 0.7x, lineWidth = max(3, radius*0.06)).
-4. If showName and name and screenRadius > 20: bold text, max(12, radius*0.4)px. Black stroke outline + white fill.
+3. Fill + stroke (darkened 0.7x via `darkenColor()`, lineWidth = max(3, radius*0.06)).
+4. If showName and name and screenRadius > 20: bold text, max(12, radius*0.4)px. Black stroke outline (lineWidth 3) + white fill.
 
 ### 6.12 Connection Logic
 
 **`connect(roomName)`**:
 1. Check WebTransport API availability.
 2. Create WebTransport to `https://<hostname>:<WT_PORT>/` with `serverCertificateHashes`.
-3. Wait for `transport.ready`.
-4. Start datagram reader (loop reading from `transport.datagrams.readable`).
-5. Get datagram writer from `transport.datagrams.writable.getWriter()`.
-6. Start 20Hz input tick.
-7. Create bidirectional stream.
-8. Send `!room:<room>:<name>\n` or `!reconnect:<token>\n`.
-9. Read stream lines in a loop, processing protocol messages.
+3. Register `transport.closed` handler for logging.
+4. Wait for `transport.ready`.
+5. Set `activeTransport`, `connectTime`.
+6. Start datagram reader (`readDatagrams(transport)`).
+7. Get datagram writer from `transport.datagrams.writable.getWriter()`.
+8. Start 20Hz input tick.
+9. Create bidirectional stream.
+10. Send `!reconnect:<token>\n` if sessionToken exists, else `!room:<room>:<name>\n`.
+11. Read stream lines in a loop, processing protocol messages (see 5.4 for full list).
 
-**`readDatagrams(transport)`**: Persistent read loop. If reader exits, pauses 100ms and restarts. Exits when `activeTransport !== transport`.
+**`readDatagrams(transport)`**: Persistent read loop. If reader exits, releases lock, pauses 100ms, and restarts. Exits when `activeTransport !== transport`.
 
-**`main(roomName)`**: Retry loop with exponential backoff. Max 10 retries. Delay: `min(1000 * retries, 5000)`. On WebTransport not supported: show error and stop.
+**`main(roomName)`**: Retry loop with exponential backoff. Max 10 retries. Delay: `min(1000 * retries, 5000)`. On WebTransport not supported: show error and stop. Generation tracking prevents stale retry loops from interfering with new connections.
 
-**`resetGameState()`**: Full state reset on new game. Clears all maps, buffers, counters, camera.
+**`resetGameState()`**: Full state reset on new game. Clears all Maps (pellets, nameCache, cellVisuals, wobblePhases, inputSendTimes), arrays (interpBuffer, inputBuffer, killFeed, recentInputs), counters, camera state, leaderboard, reliableViruses, serverStats.
 
-**Play Again**: Sends `!respawn\n` on stream writer. Resets local prediction state but keeps connection.
+**Play Again**: Sends `!respawn\n` on stream writer. Resets local prediction state but keeps connection alive. Clears myCells, selfState, inputBuffer, interpBuffer, cellVisuals, wobblePhases, inputSendTimes, killFeed, recentInputs, resets inputSeq.
 
-### 6.13 Click Handler
+### 6.13 Reliable Stream Message Handling
 
-Clicking on the "[Debug Dashboard]" text in the HUD opens `/debug` in a new tab.
+Client processes these messages from the reliable bidi stream:
+
+| Prefix | Action |
+|---|---|
+| `!id:` | Parse `<id>:<token>`, set myId and sessionToken, cache own name |
+| `!pellets:` | Bulk load: split by `;`, parse `id:x:y:color`, populate pellets Map |
+| `!pellet:spawn:` | Parse `id:x:y:color`, add to pellets Map |
+| `!pellet:eat:` | Parse id, delete from pellets Map |
+| `!name:` | Parse `id:name`, update nameCache Map |
+| `!event:eat:` | Parse `eater:victim`, add to killFeed (yellow if involves self) |
+| `!event:leave:` | Parse name, add grey "{name} left" to killFeed |
+| `!leaders:` | Parse `id:mass;...`, update leaderboard array |
+| `!stats:` | Parse 8 colon-separated values, update serverStats object. Budget = value / 100 |
+| `!viruses:` | Parse `x:y;...`, replace reliableViruses array |
+| `!dead:` | Parse player_id, if matches myId and alive: set alive=false, clear myCells, set deathTime |
+| `!error:` | Clear sessionToken |
+
+### 6.14 Click Handler
+
+Clicking on the "[Debug Dashboard]" text in the HUD (coordinates checked: x=10..200, y within HUD text area offset 108-126) opens `/debug` in a new tab.
 
 ---
 
@@ -851,12 +951,14 @@ Key details:
 
 Production deployment script. 4 steps:
 
-1. **Docker build**: `docker build --platform linux/amd64 -t webtransport-arena-amd64 .` (cross-compile for x86_64 VM).
-2. **Extract binary**: Create temp container, `docker cp` the binary out, verify architecture with `file`.
+1. **Docker build**: `docker build --platform linux/amd64 -t webtransport-arena-amd64 .` (cross-compile for x86_64 VM). Filters output to show only DONE/naming/error lines.
+2. **Extract binary**: Create temp container, `docker cp` the binary out, verify architecture with `file` (must be x86-64).
 3. **Upload**: `gcloud compute scp` binary to `/tmp/webtransport-chat` on VM.
-4. **Swap + restart**: SSH in, kill old process (PID file at `/tmp/wt-server.pid`), remove old PEM files, copy binary to `/home/ubuntu/WebTransportArena/target/release/webtransport-chat`, start with `WT_PORT=443 nohup`, write new PID file, wait 3s, show logs.
+4. **Swap + restart**: SSH in, kill old process (PID file at `/tmp/wt-server.pid`), wait 2s, remove old binary and PEM files, copy binary to `/home/ubuntu/WebTransportArena/target/release/webtransport-chat`, chmod +x, start with `sudo WT_PORT=443 nohup`, write new PID file, wait 3s, show logs.
 
 Clean up local binary after upload. Print total time.
+
+GCP project: `webtransport-arena`, zone: `us-central1-a`, VM: `webtransport-arena`.
 
 ---
 
@@ -872,7 +974,28 @@ Clean up local binary after upload. Print total time.
 
 ---
 
-## 11. Browser Compatibility
+## 11. Debug Dashboard
+
+The `/debug` page is a self-contained HTML page served as a `const DEBUG_HTML: &str` literal in main.rs. It provides:
+
+**Stats bar**: Average tick duration (last 100 ticks), peak tick (last 600 ticks), player count, cell count, ejected count, memory usage, spike count above threshold, uptime, bandwidth totals (sent/received/combined), average bandwidth rate.
+
+**Charts** (HTML5 Canvas, 1100px wide):
+1. **Tick Duration** (ms): Line chart with configurable spike threshold (default 5ms) and 50ms budget line. Spike dots highlighted in red.
+2. **Entity Counts**: Dual line chart -- green for cells, orange for ejected mass.
+3. **Bandwidth** (KB/s): Dual line chart -- blue for sent, orange for received. Computed as rate from cumulative byte counters: `(delta_bytes / 1024) / (delta_ms / 1000)`.
+
+**Spike list**: Recent ticks above the spike threshold, showing tick number, duration, player/cell/ejected counts, and time offset.
+
+**Controls**: Auto-refresh toggle (1s interval), spike threshold input.
+
+Data source: `/debug/data` returns the TickLog as a JSON array. Each sample: `[tick, duration_us, players, cells, ejected, mem_kb, wall_ms, bytes_sent, bytes_recv]`.
+
+The `drawChart()` helper draws generic line charts with grid lines, threshold lines (dashed), and value labels. Bandwidth chart has its own rendering due to needing rate computation from cumulative values.
+
+---
+
+## 12. Browser Compatibility
 
 - Chrome/Edge (desktop + Android): full support
 - Safari 26.4+ (macOS/iOS/iPadOS): supported
@@ -880,57 +1003,57 @@ Clean up local binary after upload. Print total time.
 
 ---
 
-## 12. Key Implementation Details and Gotchas
+## 13. Key Implementation Details and Gotchas
 
 1. **Player IDs are u64 internally but truncated to u16 in snapshots** -- limits to 65535 unique IDs per snapshot cycle.
 
-2. **Cell IDs are also u16** from a global AtomicU64 counter, wrapping at u16::MAX.
+2. **Cell IDs are also u16** from a global AtomicU64 counter (`NEXT_CELL_ID`), masked with `& 0xFFFF`.
 
-3. **Pellet IDs are u16** similarly. Pellets are synced via the reliable stream (bulk on join, incremental spawn/eat events).
+3. **Pellet IDs are u16** similarly (`NEXT_PELLET_ID`, masked with `& 0xFFFF`). Pellets are synced via the reliable stream (bulk on join, incremental spawn/eat events).
 
 4. **Pellets are NOT in datagram snapshots** -- they come only through the reliable stream. The server sends `!pellets:` bulk on join, then `!pellet:spawn:` and `!pellet:eat:` incremental events via the broadcast channel.
 
-5. **Viruses, ejected mass, player cells ARE in datagram snapshots** -- visibility-filtered per client.
+5. **Viruses, leaderboard, and server stats are NOT in datagram snapshots** -- they are sent as text messages on the reliable bidirectional stream at different intervals (viruses every 1s, leaderboard every 250ms, stats every 500ms).
 
-6. **Camera is server-authoritative** -- the snapshot header contains cam_x, cam_y, zoom. The client smoothly interpolates toward these targets but also overrides with local prediction when alive.
+6. **Ejected mass and player cells ARE in datagram snapshots** -- visibility-filtered and priority-culled per client, with quantized positions.
 
-7. **Watch channels for snapshot delivery** -- `tokio::sync::watch` gives always-latest semantics. If the writer outpaces the reader, stale snapshots are silently dropped.
+7. **Camera is server-authoritative** -- the snapshot header contains cam_x, cam_y, zoom as f32 values. The client smoothly interpolates toward these targets but also overrides with local prediction when alive.
 
-8. **Split is edge-triggered on the server** -- the `prev_actions` bit 0 is cleared after processing each tick (`player.prev_actions &= !1u8`). This prevents bots with infrequent AI evaluation from cascading splits.
+8. **Watch channels for snapshot delivery** -- `tokio::sync::watch` gives always-latest semantics. If the writer outpaces the reader, stale snapshots are silently dropped.
 
-9. **Eject is level-triggered** -- as long as bit 1 is set and cooldown is 0, eject fires. Cooldown resets to EJECT_COOLDOWN_TICKS (5).
+9. **Split is edge-triggered on the server** -- the `prev_actions` bit 0 is cleared after processing each tick (`player.prev_actions &= !1u8`). This prevents bots with infrequent AI evaluation from cascading splits.
 
-10. **Spawn positions**: Random for both new players and respawns. New player: `PELLET_RADIUS + rand_f32() * (MAP - 2*PELLET_RADIUS)`. Respawn: `50 + rand_f32() * (MAP - 100)`.
+10. **Eject is level-triggered** -- as long as bit 1 is set and cooldown is 0, eject fires. Cooldown resets to EJECT_COOLDOWN_TICKS (5).
 
-11. **Player color**: `(id % 12) as u8`. Deterministic from player ID.
+11. **Spawn positions**: Random for both new players and respawns. New player: `PELLET_RADIUS + rand_f32() * (MAP - 2*PELLET_RADIUS)`. Respawn: `50 + rand_f32() * (MAP - 100)`.
 
-12. **Player name sanitization**: Strip `:`, `;`, `\n`, `\r`. Cap at MAX_PLAYER_NAME_LEN (20). Default to "Player {id}" if empty.
+12. **Player color**: `(id % 12) as u8`. Deterministic from player ID.
 
-13. **Room name sanitization**: Keep only alphanumeric, `-`, `_`. Cap at MAX_ROOM_NAME_LEN (32). Default to "default" if empty.
+13. **Player name sanitization**: Strip `:`, `;`, `\n`, `\r`. Cap at MAX_PLAYER_NAME_LEN (20). Default to "Player {id}" if empty.
 
-14. **Temp PEM files** written to `std::env::temp_dir()` -- `wt-cert.pem` and `wt-key.pem`. Must be cleaned up before restart (deploy.sh handles this).
+14. **Room name sanitization**: Keep only alphanumeric, `-`, `_`. Cap at MAX_ROOM_NAME_LEN (32). Default to "default" if empty.
 
-15. **The reusable snapshot buffer** (`snap_buf`) is allocated once per tick loop iteration and `.clear()`'d for each client, avoiding per-client allocation.
+15. **Temp PEM files** written to `std::env::temp_dir()` -- `wt-cert.pem` and `wt-key.pem`. Must be cleaned up before restart (deploy.sh handles this).
 
-16. **Virus pop fragments**: Up to `min(MAX_CELLS - current_count, 8)` fragments. Each gets mass = `original_mass / (fragment_count + 1)`. Fragments launch radially at even angle intervals.
+16. **The reusable snapshot buffer** (`snap_buf`) is allocated once per tick loop iteration with capacity SNAP_MTU_BUDGET and `.clear()`'d for each client, avoiding per-client allocation.
 
-17. **Virus feeding threshold**: 7 ejected masses to trigger virus split. Counter resets to 0 after split.
+17. **Virus pop fragments**: Up to `min(MAX_CELLS - current_count, 8)` fragments. Each gets mass = `original_mass / (fragment_count + 1)`. Fragments launch radially at even angle intervals (`i / fragment_count * TAU`).
 
-18. **The event broadcast channel** has capacity 256. It carries both chat messages (with sender player ID) and system events (with sender ID u64::MAX). The event forwarder filters out messages with the same sender ID as the client.
+18. **Virus feeding threshold**: 7 ejected masses to trigger virus split. Counter resets to 0 after split. New virus spawns in the direction of the last ejected mass that triggered it.
 
-19. **Generation tracking** prevents a stale disconnect handler from removing a reconnected client's handle. Each connection gets a unique generation from NEXT_GENERATION. On disconnect, the handle is only removed if its generation matches.
+19. **The event broadcast channel** has capacity 256. It carries chat messages (with sender player ID), system events (with sender ID u64::MAX), leaderboard, stats, virus positions, pellet events, name announcements, and death notifications. The event forwarder filters out messages where sender_id matches the client's own ID.
 
-20. **RTT estimation on server**: Smoothed via EWMA: `rewind_ticks = rewind_ticks * 0.85 + raw * 0.15` where raw = `current_tick - last_snap_ack` clamped to 20. This is stored in ClientHandle but not currently used for lag compensation (the agar.io mechanics don't use projectile-style lag comp).
+20. **Generation tracking** prevents a stale disconnect handler from removing a reconnected client's handle. Each connection gets a unique generation from NEXT_GENERATION. On disconnect, the handle is only removed if its generation matches.
 
-21. **Tick catch-up**: The tick loop can process up to 3 ticks per wake-up to catch up from jitter, preventing accumulating drift. It sleeps for TICK_MS/2 (25ms) and checks how many ticks are due.
+21. **RTT estimation on server**: Smoothed via EWMA: `rewind_ticks = rewind_ticks * 0.85 + raw * 0.15` where raw = `current_tick - last_snap_ack` clamped to 20. This is stored in ClientHandle but not currently used for lag compensation (the agar.io mechanics don't use projectile-style lag comp).
 
-22. **Tick profiling**: Each tick's duration is measured and stored as smoothed EWMA (90/10 weighting) in `last_tick_us`. Peak is tracked separately and reset each stats send. Both are included in SERVER_STATS entity.
+22. **Tick catch-up**: The tick loop can process up to 3 ticks per wake-up to catch up from jitter, preventing accumulating drift. It sleeps for TICK_MS/2 (25ms) and checks how many ticks are due. Uses `last_tick += tick_duration * ticks_due` to prevent drift accumulation.
 
-23. **The `/debug` dashboard** is a self-contained HTML page with inline JS that fetches `/debug/data` every 1s and renders tick duration charts, entity count charts, and spike detection. It is served as a const string embedded in the Rust binary.
+23. **Tick profiling**: Each tick's duration is measured and stored as smoothed EWMA (90/10 weighting: `(prev * 9 + elapsed) / 10`) in `last_tick_us`. Peak is tracked via `fetch_max` and reset to 0 each stats send. Both are included in reliable stats messages.
 
-24. **Occlusion culling for snapshots**: Ejected mass that falls entirely behind a player's own large cell (radius > 30) is excluded from that client's snapshot, reducing datagram size.
+24. **The `/debug` dashboard** is a self-contained HTML page with inline JS that fetches `/debug/data` every 1s and renders tick duration charts, entity count charts, bandwidth charts, and spike detection. It is served as a const string embedded in the Rust binary.
 
-25. **Client snapshot timeout**: If alive and no snapshot received for 3s, the client forces a full reconnect (tears down transport, resets state, calls main() again).
+25. **Client snapshot timeout**: If alive and no snapshot received for 3s, the client forces a full reconnect (tears down transport, resets state, calls main() again). This is skipped when dead (the reliable `!dead:` message handles death, and the connection stays open for respawn).
 
 26. **Adaptive interpolation**: The client tracks snapshot arrival interval and jitter. interpDelay = `clamp(smoothInterval + 2*smoothJitter, 50, 200)`. This adapts to network conditions.
 
@@ -938,4 +1061,16 @@ Clean up local binary after upload. Print total time.
 
 28. **Color darkening helper**: `darkenColor(hex, factor)` parses hex color and multiplies each channel by factor. Used for cell stroke color (0.7x darker than fill).
 
-29. **The debug dashboard click handler** in the HUD checks click coordinates against the "[Debug Dashboard]" text area and opens `/debug` in a new tab.
+29. **Bandwidth tracking**: Global `AtomicU64` counters for bytes sent and received, incremented on every IO operation. Sampled per tick into TickLog. The debug dashboard computes instantaneous KB/s rates from consecutive cumulative values.
+
+30. **Ejected mass is staggered**: Only included in datagram snapshots on even ticks (`tick % 2 == 0`). The client holds the last received ejected mass data and renders it until the next update arrives.
+
+31. **Quantized snapshot format**: Player cells use 10 bytes (was 19 with f32 positions), ejected mass uses 6 bytes (was 13). Positions are camera-relative i16 at 1/4 unit precision. Radius is u8 integer. This roughly halves datagram size, critical for staying within the 1150-byte MTU budget.
+
+32. **Priority culling**: When building snapshots, own cells are always included first (sorted with dist_sq effectively 0), then other entities by ascending distance. When the MTU budget is exhausted mid-entity-block, remaining entities in that block and subsequent blocks are dropped.
+
+33. **The debug dashboard click handler** in the HUD checks click coordinates against the "[Debug Dashboard]" text area and opens `/debug` in a new tab.
+
+34. **Killer camera capture order**: Killer positions are captured into a HashMap BEFORE cells are removed from eaten players. This is critical for chain-eat scenarios where the eater might also be eaten in the same tick -- the pre-capture ensures dead players get a valid spectate camera.
+
+35. **The leaderboard display** on the client shows the player's own rank even if they're not in the top 10, by computing rank from the filtered leaderboard and replacing the 10th entry.

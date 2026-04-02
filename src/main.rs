@@ -343,6 +343,35 @@ struct Virus {
     fed_count: u8,
 }
 
+// Lightweight read-only copies for snapshot building outside the world lock
+struct SnapCell {
+    id: u16,
+    x: f32,
+    y: f32,
+    radius: f32,
+}
+
+struct SnapPlayer {
+    color: u8,
+    last_input_seq: u32,
+    cell_count: u16,
+    death_tick: u32,
+    spectate_target: Option<u64>,
+    spectate_cam: (f32, f32, f32),
+    cam_x: f32,
+    cam_y: f32,
+    zoom: f32,
+    view_r: f32,
+    cells: Vec<SnapCell>,
+}
+
+struct SnapEjected {
+    x: f32,
+    y: f32,
+    radius: f32,
+    color: u8,
+}
+
 
 struct World {
     players: HashMap<u64, Player>,
@@ -912,6 +941,7 @@ fn tick_room(room: &Room) {
     }
 
     // 5. Pellet consumption (spatial-indexed for O(cells * nearby) instead of O(cells * all_pellets))
+    {
     let World { players, pellets, ejected, viruses } = &mut *world;
     let mut pellet_grid = PelletGrid::new();
     for (pi, pellet) in pellets.iter().enumerate() {
@@ -1314,32 +1344,51 @@ fn tick_room(room: &Room) {
         }
         let _ = room.event_tx.send((u64::MAX, msg));
     }
+    } // end destructured borrow scope
+
+    // Extract lightweight snapshot data, then release the world lock so datagram readers can apply inputs
+    let include_ejected = tick % 2 == 0;
+    let snap_players: HashMap<u64, SnapPlayer> = world.players.iter().map(|(&id, p)| {
+        let (cx, cy) = p.center_of_mass();
+        (id, SnapPlayer {
+            color: p.color, last_input_seq: p.last_input_seq,
+            cell_count: p.cells.len() as u16, death_tick: p.death_tick,
+            spectate_target: p.spectate_target, spectate_cam: p.spectate_cam,
+            cam_x: cx, cam_y: cy, zoom: p.zoom(), view_r: p.viewport_radius(),
+            cells: p.cells.iter().map(|c| SnapCell {
+                id: c.id, x: c.x, y: c.y, radius: c.radius(),
+            }).collect(),
+        })
+    }).collect();
+    let snap_ejected: Vec<SnapEjected> = if include_ejected {
+        world.ejected.iter().map(|ej| SnapEjected {
+            x: ej.x, y: ej.y, radius: mass_to_radius(ej.mass), color: ej.color,
+        }).collect()
+    } else { Vec::new() };
+    drop(world); // <-- world mutex released here
 
     // 15. Build per-client datagram snapshots — quantized positions, priority-culled to MTU budget
     let mut clients = room.clients.lock().unwrap();
     let mut snap_buf: Vec<u8> = Vec::with_capacity(SNAP_MTU_BUDGET);
-    let include_ejected = tick % 2 == 0; // Phase 4: stagger ejected mass to every other tick
 
     for (&client_id, handle) in clients.iter_mut() {
-        // Determine camera position
-        let (cam_x, cam_y, zoom, view_r) = if let Some(player) = players.get(&client_id) {
-            if player.death_tick > 0 {
-                if let Some(target_id) = player.spectate_target {
-                    if let Some(killer) = players.get(&target_id) {
-                        let (cx, cy) = killer.center_of_mass();
-                        let z = killer.zoom().max(0.3);
-                        (cx, cy, z, (1200.0 / z).max(600.0).min(800.0))
+        // Determine camera position from extracted snapshot data
+        let (cam_x, cam_y, zoom, view_r) = if let Some(sp) = snap_players.get(&client_id) {
+            if sp.death_tick > 0 {
+                if let Some(target_id) = sp.spectate_target {
+                    if let Some(killer) = snap_players.get(&target_id) {
+                        let z = killer.zoom.max(0.3);
+                        (killer.cam_x, killer.cam_y, z, (1200.0 / z).max(600.0).min(800.0))
                     } else {
-                        let (sx, sy, sz) = player.spectate_cam;
+                        let (sx, sy, sz) = sp.spectate_cam;
                         (sx, sy, sz, 800.0)
                     }
                 } else {
-                    let (sx, sy, sz) = player.spectate_cam;
+                    let (sx, sy, sz) = sp.spectate_cam;
                     (sx, sy, sz, 800.0)
                 }
             } else {
-                let (cx, cy) = player.center_of_mass();
-                (cx, cy, player.zoom(), player.viewport_radius())
+                (sp.cam_x, sp.cam_y, sp.zoom, sp.view_r)
             }
         } else {
             (MAP_W / 2.0, MAP_H / 2.0, 0.5, 1200.0)
@@ -1347,18 +1396,17 @@ fn tick_room(room: &Room) {
         let view_r_sq = view_r * view_r;
 
         // Collect and sort visible cells by priority: own cells first, then by distance
-        let mut visible_cells: Vec<(u16, u16, f32, f32, f32, u8, f32)> = Vec::new(); // + dist_sq for sorting
-        for (&pid, p) in players.iter() {
-            for cell in &p.cells {
+        let mut visible_cells: Vec<(u16, u16, f32, f32, f32, u8, f32)> = Vec::new();
+        for (&pid, sp) in snap_players.iter() {
+            for cell in &sp.cells {
                 let dx = cell.x - cam_x;
                 let dy = cell.y - cam_y;
                 let dist_sq = dx * dx + dy * dy;
                 if dist_sq < view_r_sq {
-                    visible_cells.push((pid as u16, cell.id, cell.x, cell.y, cell.radius(), p.color, dist_sq));
+                    visible_cells.push((pid as u16, cell.id, cell.x, cell.y, cell.radius, sp.color, dist_sq));
                 }
             }
         }
-        // Priority sort: own cells first (dist_sq = -1 sentinel), then by distance
         let client_id_u16 = client_id as u16;
         visible_cells.sort_by(|a, b| {
             let a_own = a.0 == client_id_u16;
@@ -1368,14 +1416,14 @@ fn tick_room(room: &Room) {
         });
 
         // Collect visible ejected mass (sorted by distance, only on even ticks)
-        let mut visible_ejected: Vec<(f32, f32, f32, u8, f32)> = Vec::new(); // x, y, radius, color, dist_sq
+        let mut visible_ejected: Vec<(f32, f32, f32, u8, f32)> = Vec::new();
         if include_ejected {
-            for ej in ejected.iter() {
+            for ej in &snap_ejected {
                 let dx = ej.x - cam_x;
                 let dy = ej.y - cam_y;
                 let dist_sq = dx * dx + dy * dy;
                 if dist_sq < view_r_sq {
-                    visible_ejected.push((ej.x, ej.y, mass_to_radius(ej.mass), ej.color, dist_sq));
+                    visible_ejected.push((ej.x, ej.y, ej.radius, ej.color, dist_sq));
                 }
             }
             visible_ejected.sort_by(|a, b| a.4.partial_cmp(&b.4).unwrap());
@@ -1395,8 +1443,8 @@ fn tick_room(room: &Room) {
         snap_buf.extend_from_slice(&1u16.to_le_bytes());
         snap_buf.push(8);
         snap_buf.extend_from_slice(&(client_id as u16).to_le_bytes());
-        let (input_seq, cell_count) = if let Some(player) = players.get(&client_id) {
-            (player.last_input_seq, player.cells.len() as u16)
+        let (input_seq, cell_count) = if let Some(sp) = snap_players.get(&client_id) {
+            (sp.last_input_seq, sp.cell_count)
         } else {
             (0u32, 0u16)
         };
