@@ -18,8 +18,8 @@
 project/
   Cargo.toml           # binary name: webtransport-chat
   Cargo.lock
-  src/main.rs          # entire server (~2155 lines)
-  index.html           # entire client (inline JS, ~1358 lines)
+  src/main.rs          # entire server (~2185 lines)
+  index.html           # entire client (inline JS, ~1369 lines)
   Dockerfile           # multi-stage: rust:1.94-slim -> debian:bookworm-slim
   deploy.sh            # production deploy to GCE VM
   .gitignore           # /target, *.key
@@ -65,6 +65,35 @@ An agar.io clone: players control circular cells on a 5000x5000 map. Eat pellets
 - **Radius formula**: `sqrt(mass) * RADIUS_FACTOR` (RADIUS_FACTOR=5.0).
 - **Speed formula**: `BASE_SPEED * mass^SPEED_EXPONENT` (BASE_SPEED=6.6, SPEED_EXPONENT=-0.15).
 
+### Pellet Distribution
+
+Pellets use a clumped distribution. 15% of pellets cluster around one of ~20 hotspots on the map, 85% are uniformly random:
+
+```rust
+fn random_pellet() -> Pellet {
+    let (x, y) = if rand_f32() < 0.15 {
+        // Pick a cluster center (quantized to ~20 hotspots), scatter within radius 400
+        let cx = (rand_f32() * 5.0).floor() * (MAP_W / 5.0) + MAP_W / 10.0;
+        let cy = (rand_f32() * 4.0).floor() * (MAP_H / 4.0) + MAP_H / 8.0;
+        let angle = rand_f32() * TAU;
+        let dist = rand_f32().sqrt() * 400.0; // sqrt for uniform area distribution within circle
+        ((cx + angle.cos() * dist).clamp(0.0, MAP_W),
+         (cy + angle.sin() * dist).clamp(0.0, MAP_H))
+    } else {
+        (rand_f32() * MAP_W, rand_f32() * MAP_H)
+    };
+    Pellet { id, x, y, color: (rand_f32() * 8.0) as u8 }
+}
+```
+
+### Dynamic Pellet Count
+
+Pellet count scales with the number of connected human players:
+```
+target_pellets = PELLET_COUNT + 75 * human_count
+```
+where `PELLET_COUNT` = 750 (base) and `human_count` is alive, non-bot players. Pellet respawning occurs every 5 ticks (offset `tick % 5 == 2`).
+
 ### Death and Spectating
 
 When all of a player's cells are eaten:
@@ -78,7 +107,7 @@ When all of a player's cells are eaten:
 
 ### Bots
 
-The room maintains at least `MIN_PLAYERS` (40) entities. Bots fill empty slots.
+The room maintains at least `MIN_PLAYERS` (75) entities. Bots fill empty slots.
 
 **Bot names**: "Munch", "Blob", "NomNom", "Chomper", "Jelly", "Dot", "Splat", "Goober", "Nibble", "Morsel", "Snack", "Gulp", "Bloop", "Ooze", "Wiggles"
 
@@ -262,14 +291,15 @@ Ring buffer capacity: `TICK_LOG_CAP` = 1200 (60 seconds at 20Hz). When full, dra
 
 ### Spatial Grids
 
-Two spatial hash grids with cell size `GRID_SIZE` = 200:
+Three spatial hash grids, all with cell size `GRID_SIZE` = 200:
 
-- `SpatialGrid`: indexes `(player_id, cell_index)` for player-vs-player collision. 3x3 neighborhood query.
-- `PelletGrid`: indexes pellet indices for pellet consumption. Same 3x3 neighborhood query.
+- **`SpatialGrid`**: indexes `(player_id, cell_index)` for player-vs-player collision. 3x3 neighborhood query.
+- **`PelletGrid`**: indexes pellet indices for pellet consumption. Same 3x3 neighborhood query. Reuses `SpatialGrid::key()`.
+- **Ejected mass grid**: Uses `PelletGrid` type (same structure) for ejected mass consumption. Only indexes stationary ejected mass (`boost_ticks == 0`). Rebuilt from scratch each tick.
 
 Key function: `fn key(x: f32, y: f32) -> (i32, i32)` = `((x / GRID_SIZE) as i32, (y / GRID_SIZE) as i32)`
 
-Both grids are rebuilt from scratch each tick (not persistent). The PelletGrid reuses `SpatialGrid::key()`.
+All grids are rebuilt from scratch each tick (not persistent).
 
 ### Position Quantization Functions
 
@@ -305,9 +335,9 @@ The tick loop runs in a dedicated `tokio::spawn` task. It sleeps for `TICK_MS/2`
 
 6. **Player eating player**: Using spatial grid, find cross-player cell pairs where eater radius > victim radius * EAT_RATIO and distance < eater_radius - victim_radius * EAT_OVERLAP. Capture killer positions BEFORE removing cells. Transfer mass. Remove eaten cells. Mark players with no cells as dead (set death_tick, spectate_target, spectate_cam from pre-captured killer positions). Send kill events (`!event:eat:`) and death events (`!dead:`) on broadcast. Update spectate cameras for all dead players each tick. Remove players dead longer than SPECTATE_TICKS.
 
-7. **Pellet consumption**: Build PelletGrid. Check player cells against nearby pellets. Eat if distance_sq < (cell_radius + PELLET_RADIUS)^2. Broadcast `!pellet:eat:<id>` events. Remove eaten pellets.
+7. **Pellet consumption**: Build PelletGrid. Check player cells against nearby pellets. Eat if distance_sq < (cell_radius + PELLET_RADIUS)^2. Collect all eaten pellet IDs, sort and dedup, then broadcast as a single batched message `!pellet:eat:<id>,<id>,<id>,...`. Remove eaten pellets.
 
-8. **Ejected mass consumption**: Player cells eat stopped ejected mass (boost_ticks == 0) if cell radius > ejected radius * EAT_RATIO and distance_sq < (sum of radii)^2.
+8. **Ejected mass consumption**: Build a spatial grid for stationary ejected mass (boost_ticks == 0, reusing PelletGrid type). Player cells eat stationary ejected mass if cell radius > ejected radius * EAT_RATIO and distance_sq < (sum of radii)^2.
 
 9. **Virus interaction**: Moving ejected mass (boost_ticks > 0) feeds viruses on contact. After 7 feedings, virus spawns a new virus in the ejected mass direction (offset 100 units, clamped 50..MAP-50). Player cells larger than virus radius that touch a virus explode: largest cell splits into up to 8 fragments (min(MAX_CELLS - current, 8)). Fragments launch radially with `SPLIT_LAUNCH_TICKS` and `MERGE_DELAY_TICKS`. Each fragment gets mass = `original_mass / (fragment_count + 1)`. Consumed viruses are removed.
 
@@ -315,23 +345,23 @@ The tick loop runs in a dedicated `tokio::spawn` task. It sleeps for `TICK_MS/2`
 
 11. **Mass decay** (every 5 ticks, offset `tick % 5 == 0`): Cells above DECAY_THRESHOLD lose `mass * DECAY_RATE * 5.0`.
 
-12. **Respawn pellets** (every 5 ticks, offset `tick % 5 == 2`): Refill to PELLET_COUNT (1000). Broadcast `!pellet:spawn:<id>:<x as i32>:<y as i32>:<color>` for each.
+12. **Respawn pellets** (every 5 ticks, offset `tick % 5 == 2`): Compute target as `PELLET_COUNT + 75 * human_count`. Spawn pellets in a while loop until `pellets.len() >= target`. All spawned pellets are batched into a single broadcast message: `!pellet:spawn:id:x:y:color;id:x:y:color;...` (positions as `i32`).
 
 13. **Respawn viruses** (every 10 ticks, offset `tick % 10 == 4`): Refill to VIRUS_COUNT (30).
 
-14. **Bot lifecycle**: Spawn bots to maintain MIN_PLAYERS (40) alive entities. Remove excess bots (smallest by total_mass) when humans push count over.
+14. **Bot lifecycle**: Spawn bots to maintain MIN_PLAYERS (75) alive entities. Remove excess bots (smallest by total_mass) when humans push count over.
 
 15. **Bot AI**: Compute target direction and actions for each bot (see Bot section above).
 
 16. **Build leaderboard** (every 5 ticks, offset `tick % 5 == 3`): Top 10 by total mass. Sent via reliable broadcast as `!leaders:<id_u16>:<mass_u32>;...`.
 
-17. **Broadcast server stats** (every 10 ticks, offset `tick % 10 == 0`): `!stats:<tick_us>:<player_count>:<budget_bps>:<mem_kb>:<peak_us>:<total_cells>:<ejected_count>:<client_count>`. Budget BPS = `(tick_us * 10000 / 50000).min(65535)`. Client count = non-bot clients only.
+17. **Broadcast server stats** (every 10 ticks, offset `tick % 10 == 0`): `!stats:<tick_us>:<player_count>:<budget_bps>:<mem_kb>:<peak_us>:<total_cells>:<ejected_count>:<client_count>:<bot_count>`. Budget BPS = `(tick_us * 10000 / 50000).min(65535)`. Client count = non-bot clients only. Bot count = alive bots only.
 
 18. **Broadcast viruses** (every 20 ticks = 1s, offset `tick % 20 == 5`): `!viruses:<x as i32>:<y as i32>;...`.
 
 19. **Extract snapshot data (SnapPlayer/SnapEjected), release world mutex**: After all game logic completes, the server copies all player and ejected mass data into lightweight `SnapPlayer` and `SnapEjected` structs. Player center_of_mass, zoom, and viewport_radius are pre-computed. Ejected mass radius is pre-computed from mass. The `include_ejected` flag (`tick % 2 == 0`) controls whether ejected data is extracted (staggered). After extraction, `drop(world)` releases the world mutex, allowing datagram reader tasks to apply new player inputs concurrently while snapshots are being serialized.
 
-20. **Build per-client datagram snapshots**: Using only the extracted SnapPlayer/SnapEjected data and the clients mutex. Quantized positions with hard MTU budget. See section 5.3 for full binary format.
+20. **Build per-client datagram snapshots**: Using only the extracted SnapPlayer/SnapEjected data and the clients mutex. Quantized positions with hard MTU budget and threat-priority culling. See section 5.3 for full binary format.
 
 ### Connection Handling (`handle_client()`)
 
@@ -437,7 +467,7 @@ const RADIUS_FACTOR: f32 = 5.0;             // radius = sqrt(mass) * this
 const BASE_SPEED: f32 = 6.6;                // base movement speed
 const SPEED_EXPONENT: f32 = -0.15;          // speed = BASE_SPEED * mass^this
 
-const PELLET_COUNT: usize = 1000;
+const PELLET_COUNT: usize = 750;            // base pellet count (+ 75 per human player)
 const PELLET_MASS: f32 = 1.0;
 const PELLET_RADIUS: f32 = 5.0;
 
@@ -486,7 +516,7 @@ const MAX_CHAT_MSG_LEN: usize = 200;
 const MAX_STREAM_BUFFER: usize = 65536;
 const STREAM_MSG_RATE_TICKS: u32 = 4;       // 200ms between chat messages
 
-const MIN_PLAYERS: usize = 40;              // bot target count
+const MIN_PLAYERS: usize = 75;              // bot target count
 
 const TICK_LOG_CAP: usize = 1200;           // 60 seconds of samples
 ```
@@ -592,14 +622,24 @@ Type 4 - EJECTED (6 bytes each, quantized, only on even ticks):
 - `SNAP_MTU_BUDGET` = 1150 bytes. Before writing each entity, the server checks `snap_buf.len() + entity_size + 1 > SNAP_MTU_BUDGET` (the +1 is for the END tag). If exceeded, remaining entities are silently dropped.
 - This prevents QUIC datagram fragmentation and keeps packets within typical MTU limits.
 
-**Priority culling:**
-- Player cells are sorted by priority: own cells first (always included), then by ascending distance from camera.
+**Threat-priority culling:**
+- Player cells are sorted into a priority list: own cells always come first, then all other cells are ranked by **threat level** (radius/distance ratio, descending). The sorting uses `radius^2 * other_dist_sq` vs `other_radius^2 * dist_sq` to avoid sqrt:
+  ```rust
+  // Own cells first
+  if a_own != b_own { return b_own.cmp(&a_own); }
+  // Sort by threat level: radius/distance (descending). Large nearby cells first.
+  let a_threat = (a.radius * a.radius) as f64 * b.dist_sq as f64;
+  let b_threat = (b.radius * b.radius) as f64 * a.dist_sq as f64;
+  b_threat.partial_cmp(&a_threat).unwrap()
+  ```
+- This ensures that when the MTU budget is exhausted, the cells most relevant to gameplay (own cells, then large nearby threats) are prioritized over small distant cells.
 - Ejected mass is sorted by ascending distance from camera.
-- When the MTU budget is exhausted, far-away entities are the first to be dropped.
+- When the MTU budget is exhausted, far-away or low-threat entities are the first to be dropped.
 
 **Ejected mass staggering (server side):**
 - Ejected mass is only included in snapshots on even ticks (`tick % 2 == 0`). This halves the bandwidth for ejected mass.
 - The SnapEjected extraction is skipped entirely on odd ticks (empty Vec), so no unnecessary copying occurs.
+- On even ticks, the ejected section header is always written (even if count=0) so the client can distinguish "server omitted this section" (odd tick, no header) from "nothing visible" (even tick, count=0).
 
 **What is NOT in datagram snapshots (moved to reliable stream):**
 - Viruses (sent via `!viruses:` every 20 ticks)
@@ -620,14 +660,14 @@ All messages are UTF-8 text lines terminated by `\n`.
 **Server -> Client:**
 - `!id:<id>:<token>\n` -- assigned player ID and session token
 - `!pellets:<id>:<x>:<y>:<color>;...\n` -- bulk pellet data on join
-- `!pellet:spawn:<id>:<x>:<y>:<color>\n` -- new pellet spawned
-- `!pellet:eat:<id>\n` -- pellet consumed
+- `!pellet:spawn:<id>:<x>:<y>:<color>;...\n` -- batched new pellets spawned (semicolon-separated entries)
+- `!pellet:eat:<id>,<id>,<id>,...\n` -- batched pellet consumption (comma-separated IDs)
 - `!name:<id>:<name>\n` -- player name announcement
 - `!event:eat:<eater_name>:<victim_name>\n` -- kill event
 - `!event:leave:<name>\n` -- player left
 - `!dead:<player_id>\n` -- player died (reliable death notification)
 - `!leaders:<id_u16>:<mass_u32>;...\n` -- top 10 leaderboard (every 5 ticks)
-- `!stats:<tick_us>:<player_count>:<budget_bps>:<mem_kb>:<peak_us>:<cells>:<ejected>:<clients>\n` -- server stats (every 10 ticks)
+- `!stats:<tick_us>:<player_count>:<budget_bps>:<mem_kb>:<peak_us>:<cells>:<ejected>:<clients>:<bots>\n` -- server stats (every 10 ticks, 9 fields)
 - `!viruses:<x_i32>:<y_i32>;...\n` -- all virus positions (every 20 ticks = 1s)
 - `!error:room_full\n` -- room creation denied
 - `!error:server_full\n` -- server at capacity
@@ -635,6 +675,10 @@ All messages are UTF-8 text lines terminated by `\n`.
 - `<name>: <text>\n` -- chat message from another player
 
 **Event forwarder filtering**: Each client's forwarder only relays messages where `sender_id != self_id`. Kill events, system messages, leaderboard, stats, and virus updates use sender_id = `u64::MAX`.
+
+**Batched pellet events**: Pellet spawn and eat events are batched into single messages per tick:
+- Spawn: `!pellet:spawn:id:x:y:color;id:x:y:color;...` (semicolon-separated entries)
+- Eat: `!pellet:eat:id,id,id,...` (comma-separated IDs)
 
 ### 5.5 Snapshot Viewport Filtering
 
@@ -731,7 +775,7 @@ let smoothRtt = 0, smoothInterval = TICK_MS, smoothJitter = 0;
 let interpDelay = 100, clockOffset = null;
 let lastProcessedTick = 0, packetCount = 0, lostPackets = 0;
 let leaderboard = [];               // [{id, mass}] (from reliable stream)
-let serverStats = {tickUs:0, players:0, budgetPct:0, memKb:0, peakUs:0, cells:0, ejected:0, clients:0};
+let serverStats = {tickUs:0, players:0, budgetPct:0, memKb:0, peakUs:0, cells:0, ejected:0, clients:0, bots:0};
 let reliableViruses = [];           // [{x, y}] (from reliable stream, every ~1s)
 
 // Hold buffers for staggered data
@@ -757,12 +801,15 @@ The server sends ejected mass only on even ticks to halve bandwidth. Without a h
 
 **`heldEjected`** persists the last received ejected mass array across ticks that omit it. In `onSnapshot()`:
 ```javascript
-if (snap.ejected.length > 0) heldEjected = snap.ejected;
+// snap.ejected is null when section absent (odd tick), [] when present but empty
+if (snap.ejected !== null) heldEjected = snap.ejected;
 ```
 
 The render loop always draws from `heldEjected` rather than the raw snapshot's ejected array. This means ejected mass stays visible until the next even-tick snapshot arrives with updated data.
 
 The hold buffer is cleared on `resetGameState()` (new game) and on "Play Again" (via the full `heldEjected = []` reset).
+
+The client parser distinguishes between "section absent" (odd tick, no ejected header at all -> `null`) and "section present but empty" (even tick, count=0 -> `[]`). Only non-null values update the hold buffer.
 
 ### 6.6 Input System
 
@@ -792,18 +839,18 @@ The hold buffer is cleared on `resetGameState()` (new game) and on "Play Again" 
 
 ### 6.7 Snapshot Processing
 
-**`parseSnapshot(raw)`**: Reads the tagged entity block format with quantized positions. Returns `{tick, camX, camY, zoom, cells[], ejected[], self_state}`.
+**`parseSnapshot(raw)`**: Reads the tagged entity block format with quantized positions. Returns `{tick, camX, camY, zoom, cells[], ejected, self_state}`.
 
 Decoding for each entity type:
 - Cells: `x = camX + dx_i16 / 4`, `y = camY + dy_i16 / 4`, radius = u8 directly
-- Ejected: same decoding as cells but no owner/cellId
+- Ejected: same decoding as cells but no owner/cellId. Returns `null` when section absent (odd tick), `[]` when present but empty.
 - Self-state: `{id, lastInputSeq, cellCount}`
 - Unknown types: skip `count * perEntity` bytes (forward compatibility)
 
 **`onSnapshot(raw)`**:
 1. Parse snapshot.
 2. Skip if tick <= lastProcessedTick (stale).
-3. **Update hold buffers**: If `snap.ejected.length > 0`, update `heldEjected = snap.ejected`. This persists ejected mass across odd ticks when the server omits it.
+3. **Update hold buffers**: If `snap.ejected !== null`, update `heldEjected = snap.ejected`. This persists ejected mass across odd ticks when the server omits it.
 4. Update cellVisuals for other players' cells (set target positions tx/ty/tr for exponential smoothing; new cells snap immediately).
 5. Remove cells not seen for 500ms (delete from cellVisuals and wobblePhases).
 6. Track packet loss from tick gaps.
@@ -881,14 +928,22 @@ Called in the render loop with `scale = dt / TICK_MS`.
     - Leaderboard (top right, 200px wide, shows top 10 + self if not in top 10 with computed rank)
     - Minimap (bottom right, 150x150px, own position dot with mass-scaled size)
     - Score (bottom center, bold 20px)
-    - Debug HUD (bottom left, 190x146px): FPS, RTT, loss%, interp delay, tick duration + budget%, peak tick, cells + ejected count, player count + online count + memory, player ID, clickable "[Debug Dashboard]" link
+    - Debug HUD (bottom left, 190x146px): FPS, RTT, loss%, interp delay, tick duration + budget%, peak tick, cells + ejected count, `N players | M bots | mem`, player ID, clickable "[Debug Dashboard]" link
     - Touch buttons (if touch device)
 
 15. **Spectate timer**: If dead and `now - deathTime > SPECTATE_DURATION`, show death screen.
 
 16. **Snapshot timeout**: If alive, connected, and no snapshots for 3s, force full reconnect (tears down transport, resets state, calls main() again). Skipped when dead.
 
-### 6.11 Wobble/Jelly Effect
+### 6.11 HUD Player/Bot Breakdown
+
+The HUD displays a combined player and bot count from the server stats reliable stream:
+```javascript
+ctx.fillText(`${serverStats.clients} players | ${serverStats.bots} bots | ${memStr}`, x + 8, y + 90);
+```
+`serverStats.clients` is the count of non-bot connected clients. `serverStats.bots` is the count of alive bots. Both come from the `!stats:` message (9th field is bot count, parsed as `parseInt(p[8]) || 0` for backward compatibility).
+
+### 6.12 Wobble/Jelly Effect
 
 Each cell gets a persistent set of wobble phases (per cellId, stored in `wobblePhases` Map). Each of WOBBLE_POINTS (30) boundary points has 3 parameters stored in a Float32Array(90):
 - `phases[i*3]`: phase offset (random 0..2pi)
@@ -903,7 +958,7 @@ Falls back to `ctx.arc()` when screen radius < WOBBLE_MIN_SCREEN_R (12px).
 
 Pre-allocated Float32Array scratch buffers (`_wobblePx`, `_wobblePy`) of WOBBLE_POINTS length to avoid per-frame GC.
 
-### 6.12 Cell Rendering
+### 6.13 Cell Rendering
 
 `drawCell(x, y, radius, colorIdx, name, showName, cellId, time)`:
 1. Fill color from CELL_COLORS[colorIdx % 12].
@@ -911,7 +966,7 @@ Pre-allocated Float32Array scratch buffers (`_wobblePx`, `_wobblePy`) of WOBBLE_
 3. Fill + stroke (darkened 0.7x via `darkenColor()`, lineWidth = max(3, radius*0.06)).
 4. If showName and name and screenRadius > 20: bold text, max(12, radius*0.4)px. Black stroke outline (lineWidth 3) + white fill.
 
-### 6.13 Connection Logic
+### 6.14 Connection Logic
 
 **`connect(roomName)`**:
 1. Check WebTransport API availability.
@@ -930,11 +985,11 @@ Pre-allocated Float32Array scratch buffers (`_wobblePx`, `_wobblePy`) of WOBBLE_
 
 **`main(roomName)`**: Retry loop with exponential backoff. Max 10 retries. Delay: `min(1000 * retries, 5000)`. On WebTransport not supported: show error and stop. Generation tracking prevents stale retry loops from interfering with new connections.
 
-**`resetGameState()`**: Full state reset on new game. Clears all Maps (pellets, nameCache, cellVisuals, wobblePhases, inputSendTimes), arrays (interpBuffer, inputBuffer, killFeed, recentInputs), counters, camera state, leaderboard, reliableViruses, heldEjected, serverStats.
+**`resetGameState()`**: Full state reset on new game. Clears all Maps (pellets, nameCache, cellVisuals, wobblePhases, inputSendTimes), arrays (interpBuffer, inputBuffer, killFeed, recentInputs), counters, camera state, leaderboard, reliableViruses, heldEjected, serverStats (including bots field).
 
 **Play Again**: Sends `!respawn\n` on stream writer. Resets local prediction state but keeps connection alive. Clears myCells, selfState, inputBuffer, interpBuffer, cellVisuals, wobblePhases, inputSendTimes, killFeed, recentInputs, resets inputSeq.
 
-### 6.14 Reliable Stream Message Handling
+### 6.15 Reliable Stream Message Handling
 
 Client processes these messages from the reliable bidi stream:
 
@@ -942,18 +997,18 @@ Client processes these messages from the reliable bidi stream:
 |---|---|
 | `!id:` | Parse `<id>:<token>`, set myId and sessionToken, cache own name |
 | `!pellets:` | Bulk load: split by `;`, parse `id:x:y:color`, populate pellets Map |
-| `!pellet:spawn:` | Parse `id:x:y:color`, add to pellets Map |
-| `!pellet:eat:` | Parse id, delete from pellets Map |
+| `!pellet:spawn:` | Batched: split by `;`, parse `id:x:y:color` per entry, add to pellets Map |
+| `!pellet:eat:` | Batched: split by `,`, parse each id, delete from pellets Map |
 | `!name:` | Parse `id:name`, update nameCache Map |
 | `!event:eat:` | Parse `eater:victim`, add to killFeed (yellow if involves self) |
 | `!event:leave:` | Parse name, add grey "{name} left" to killFeed |
 | `!leaders:` | Parse `id:mass;...`, update leaderboard array |
-| `!stats:` | Parse 8 colon-separated values, update serverStats object. Budget = value / 100 |
+| `!stats:` | Parse 9 colon-separated values, update serverStats object. Budget = value / 100. Bots = `parseInt(p[8]) \|\| 0` |
 | `!viruses:` | Parse `x:y;...`, replace reliableViruses array |
 | `!dead:` | Parse player_id, if matches myId and alive: set alive=false, clear myCells, set deathTime |
 | `!error:` | Clear sessionToken |
 
-### 6.15 Click Handler
+### 6.16 Click Handler
 
 Clicking on the "[Debug Dashboard]" text in the HUD (coordinates checked: x=10..200, y within HUD text area offset 108-126) opens `/debug` in a new tab.
 
@@ -1063,11 +1118,11 @@ The `drawChart()` helper draws generic line charts with grid lines, threshold li
 
 3. **Pellet IDs are u16** similarly (`NEXT_PELLET_ID`, masked with `& 0xFFFF`). Pellets are synced via the reliable stream (bulk on join, incremental spawn/eat events).
 
-4. **Pellets are NOT in datagram snapshots** -- they come only through the reliable stream. The server sends `!pellets:` bulk on join, then `!pellet:spawn:` and `!pellet:eat:` incremental events via the broadcast channel.
+4. **Pellets are NOT in datagram snapshots** -- they come only through the reliable stream. The server sends `!pellets:` bulk on join, then batched `!pellet:spawn:` and `!pellet:eat:` incremental events via the broadcast channel.
 
 5. **Viruses, leaderboard, and server stats are NOT in datagram snapshots** -- they are sent as text messages on the reliable bidirectional stream at different intervals (viruses every 1s, leaderboard every 250ms, stats every 500ms).
 
-6. **Ejected mass and player cells ARE in datagram snapshots** -- visibility-filtered and priority-culled per client, with quantized positions.
+6. **Ejected mass and player cells ARE in datagram snapshots** -- visibility-filtered and threat-priority-culled per client, with quantized positions.
 
 7. **Camera is server-authoritative** -- the snapshot header contains cam_x, cam_y, zoom as f32 values. The client smoothly interpolates toward these targets but also overrides with local prediction when alive.
 
@@ -1115,11 +1170,11 @@ The `drawChart()` helper draws generic line charts with grid lines, threshold li
 
 29. **Bandwidth tracking**: Global `AtomicU64` counters for bytes sent and received, incremented on every IO operation. Sampled per tick into TickLog. The debug dashboard computes instantaneous KB/s rates from consecutive cumulative values.
 
-30. **Ejected mass staggering and hold buffers**: Server only includes ejected mass in snapshots on even ticks (`tick % 2 == 0`). The client maintains `heldEjected` -- a hold buffer that persists the last received ejected mass data across ticks that omit it. This prevents visual flicker (ejected mass appearing/disappearing every other frame). The hold buffer is updated only when the snapshot contains ejected data (`snap.ejected.length > 0`), ensuring odd-tick snapshots leave the previous ejected data intact.
+30. **Ejected mass staggering and hold buffers**: Server only includes ejected mass in snapshots on even ticks (`tick % 2 == 0`). The client maintains `heldEjected` -- a hold buffer that persists the last received ejected mass data across ticks that omit it. This prevents visual flicker (ejected mass appearing/disappearing every other frame). The hold buffer is updated only when the snapshot's ejected section is present (`snap.ejected !== null`), so odd-tick snapshots (which lack the section entirely) leave the previous ejected data intact. Even-tick snapshots with count=0 correctly clear the hold buffer.
 
 31. **Quantized snapshot format**: Player cells use 10 bytes (was 19 with f32 positions), ejected mass uses 6 bytes (was 13). Positions are camera-relative i16 at 1/4 unit precision. Radius is u8 integer. This roughly halves datagram size, critical for staying within the 1150-byte MTU budget.
 
-32. **Priority culling**: When building snapshots, own cells are always included first (sorted with dist_sq effectively 0), then other entities by ascending distance. When the MTU budget is exhausted mid-entity-block, remaining entities in that block and subsequent blocks are dropped.
+32. **Threat-priority culling**: When building snapshots, own cells are always included first, then other cells are sorted by threat level (radius/distance ratio, descending) using a cross-multiplication trick to avoid sqrt: `a_radius^2 * b_dist_sq` vs `b_radius^2 * a_dist_sq`. This prioritizes large nearby threats over small distant cells. When the MTU budget is exhausted mid-entity-block, remaining low-priority entities are dropped.
 
 33. **The debug dashboard click handler** in the HUD checks click coordinates against the "[Debug Dashboard]" text area and opens `/debug` in a new tab.
 
@@ -1128,3 +1183,15 @@ The `drawChart()` helper draws generic line charts with grid lines, threshold li
 35. **The leaderboard display** on the client shows the player's own rank even if they're not in the top 10, by computing rank from the filtered leaderboard and replacing the 10th entry.
 
 36. **World mutex early release via SnapPlayer/SnapEjected extraction**: After all game logic in `tick_room()` completes, all data needed for snapshot building is copied into lightweight `SnapPlayer` and `SnapEjected` structs. The world mutex is then explicitly dropped before the per-client snapshot building loop begins. This allows datagram reader tasks (which need the world mutex to apply player inputs) to proceed concurrently with snapshot serialization. The snapshot building loop only needs the clients mutex. Pre-computed fields in SnapPlayer include center_of_mass (cam_x/cam_y), zoom, and viewport_radius. Pre-computed fields in SnapEjected include radius (from mass via `mass_to_radius()`).
+
+37. **Dynamic pellet count**: The target pellet count is `PELLET_COUNT (750) + 75 * human_count`. Human count is alive non-bot players. This means more food is available when more human players are active.
+
+38. **Clumped pellet distribution**: 15% of pellets cluster around ~20 grid-aligned hotspots (5x4 grid), scattered within radius 400 using sqrt distribution for uniform area coverage. 85% are uniformly random across the map.
+
+39. **Batched pellet events**: Pellet eat and spawn events are collected within a tick and sent as single batched messages rather than individual messages per pellet. Eat: comma-separated IDs (`!pellet:eat:1,5,23`). Spawn: semicolon-separated entries (`!pellet:spawn:100:1234:567:3;101:890:123:5`).
+
+40. **Ejected mass spatial grid**: Stationary ejected mass (boost_ticks == 0) is indexed in a spatial grid (reusing PelletGrid type) for O(cells * nearby) consumption checks instead of O(cells * all_ejected).
+
+41. **Bot count in stats**: The `!stats:` message includes a 9th field for alive bot count, allowing the client HUD to display player and bot counts separately. The client parses this with `parseInt(p[8]) || 0` for backward compatibility.
+
+42. **75 bots**: MIN_PLAYERS is 75, significantly populating the world. Bot spawn uses `while total < MIN_PLAYERS && players.len() < MIN_PLAYERS` to avoid exceeding the target.

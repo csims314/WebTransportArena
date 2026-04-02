@@ -22,7 +22,7 @@ cargo run
 - Eject mass to feed viruses or bait opponents
 - Viruses explode large players into fragments; feed a virus 7 ejected masses to spawn a new one
 - Mass decays over time above 200 -- stay active or shrink
-- 40 AI bots per room with 4 personality types:
+- 75 AI bots per room with 4 personality types:
   - **Grazer** -- passive pellet farmer, avoids conflict
   - **Hunter** -- aggressive predator, chases players and splits to kill
   - **Opportunist** -- balanced and context-sensitive, occasional mass ejects
@@ -30,13 +30,17 @@ cargo run
 - Bots spawn at varied sizes (mass 10--500) for a more natural-feeling lobby
 - Random spawn positions across the 5000x5000 map
 - Death spectating -- camera follows your killer for 5 seconds before the death screen appears
+- Dynamic pellet scaling -- base 750 pellets plus 75 per connected human player, keeping food density healthy as the lobby fills
+- Clumped pellet distribution -- 15% of pellets spawn in clusters around map hotspots for strategic high-value areas
 
 **Networking**
 - Authoritative server at 20 Hz tick rate
-- Quantized snapshot protocol with hard MTU budget (1150 bytes) -- positions encoded as i16 offsets from camera center at 1/4 game-unit precision, radii as u8, priority-sorted by distance with own cells always first
+- Quantized snapshot protocol with hard MTU budget (1150 bytes) -- positions encoded as i16 offsets from camera center at 1/4 game-unit precision, radii as u8
+- Threat-priority MTU culling -- visible cells are sorted with own cells first, then by threat level (radius^2 / distance), so when the datagram hits the MTU cap, low-threat distant cells are dropped first while nearby dangers always appear
 - Tagged entity format: type tag + count + per-entity size, allowing graceful skip of unknown types
 - Ejected mass staggered to every other tick to reduce datagram size; client hold buffer persists last received data so ejected mass renders at full 20Hz without flicker
 - Leaderboard, server stats, and viruses sent via reliable stream instead of datagrams to stay within MTU budget
+- Batched pellet events -- spawn and eat events are aggregated into single reliable stream messages (semicolon-delimited spawns, comma-delimited eats) to reduce per-event overhead
 - Client-side prediction with server reconciliation (rollback unconfirmed inputs)
 - Frame-rate-independent exponential smoothing for other players
 - Reconciliation error decay -- corrections from server snapshots are absorbed as exponentially decaying offsets (100ms halflife) rather than snapping, producing smooth visual corrections even under packet loss
@@ -46,6 +50,7 @@ cargo run
 - Delta-encoded pellet updates over reliable stream
 - Reconnection with 30-second grace period (preserves your cells)
 - Bandwidth monitoring -- cumulative bytes sent/received tracked via atomics, exposed on debug dashboard
+- Spatial grids for collision detection -- separate grids for player cells, pellets, and ejected mass avoid O(n*m) brute-force checks
 
 **Client Smoothing Architecture**
 
@@ -65,7 +70,8 @@ All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame
 - Minimap with player position indicator
 - Score display and peak score on death
 - Network stats: FPS, RTT, packet loss %, interpolation delay
-- Server performance: tick duration, peak tick time, budget %, cell/ejected counts, memory, player count, online client count
+- Server performance: tick duration, peak tick time, budget %, cell/ejected counts, memory
+- Player and bot counts shown separately in HUD (e.g. "3 players | 72 bots")
 - Lobby screen with name and room selection
 - Dark theme toggle (persists via localStorage), applies to lobby, game background, and grid
 - Wobble/jelly cell physics for visual flair (layered sine waves, 30 boundary points per cell)
@@ -118,18 +124,19 @@ Direction + actions       -datagram->  Apply inputs, move cells
   [i8 dir_x, i8 dir_y, u8 actions]    Eat logic (pellets, players, ejected)
   + seq number + snapshot ack          Split/merge/eject physics
   + redundant prior inputs             Virus interaction (pop + feed)
-                                       Bot AI (4 personalities, 40 bots)
+                                       Bot AI (4 personalities, 75 bots)
                                        Mass decay
+                                       Dynamic pellet scaling (750 + 75/human)
                                        Build per-client viewport snapshot
 
 Parse quantized snapshot  <-datagram-  Tagged entity format (MTU-budgeted):
   -> reconcile own cells (rollback)      [tag, count, size_per] per section
   -> error decay smoothing               Player cells: i16 offsets, u8 radius
   -> hold buffer for staggered entities  Ejected mass: staggered every 2nd tick
-  -> smooth other players (60ms)         World lock released before serialization
+  -> smooth other players (60ms)         Threat-priority culling (own > large+near)
   -> render at 60fps (pixel-snapped)     Self-state: input ack + cell count
 
-Pellet map (local)        <--stream--  Delta-encoded pellet spawn/eat
+Pellet map (local)        <--stream--  Batched pellet spawn/eat events
 Kill feed, names, events  <--stream--  Reliable delivery via bidi stream
 Leaderboard (top 10)      <--stream--  Broadcast every 250ms (5 ticks)
 Server stats              <--stream--  Broadcast every 500ms (10 ticks)
@@ -141,7 +148,7 @@ Debug dashboard at /debug              Tick profiling ring buffer (1200 samples)
   bandwidth charts (KB/s)                memory + player tracking
 ```
 
-The server is a single Rust binary (`src/main.rs`, ~2150 lines) with the client (`index.html`, ~1360 lines) embedded at compile time via `include_str!`. No build step for the client. The tick loop extracts lightweight snapshot copies (SnapPlayer/SnapEjected structs) and releases the world mutex before building per-client datagrams, so input readers are not blocked during serialization. See `CLAUDE.md` for the full protocol specification and deployment details.
+The server is a single Rust binary (`src/main.rs`, ~2180 lines) with the client (`index.html`, ~1370 lines) embedded at compile time via `include_str!`. No build step for the client. The tick loop extracts lightweight snapshot copies (SnapPlayer/SnapEjected structs) and releases the world mutex before building per-client datagrams, so input readers are not blocked during serialization. Spatial grids accelerate collision checks for player cells, pellets, and ejected mass. See `CLAUDE.md` for the full protocol specification and deployment details.
 
 ## Configuration
 
