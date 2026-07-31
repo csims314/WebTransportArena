@@ -14,21 +14,24 @@ cargo run
 # open https://localhost:8080
 ```
 
+Pick a name and a room on the lobby screen, then hit **Play**. The server listens on `:8080` (HTTPS game page) and `:4433` (WebTransport/QUIC over UDP). The cert is self-signed, so the browser will warn on the HTTPS page — accept it once; the WebTransport connection itself is pinned by SHA-256 hash and needs no warning.
+
 ## Features
 
 **Gameplay**
-- Eat pellets and smaller players to grow
-- Split into up to 16 cells to chase or escape (cells merge after 30s)
-- Eject mass to feed viruses or bait opponents
-- Viruses explode large players into fragments; feed a virus 7 ejected masses to spawn a new one
+- Eat pellets and smaller players to grow (you need to be 1.1x the target's radius and overlap it by 60%)
+- Split into up to 16 cells to chase or escape (cells merge again after 30s)
+- Eject mass to feed viruses or bait opponents (costs 16 mass, drops a 13-mass blob)
+- 30 viruses on the map: touching one while larger than it pops your biggest cell into up to 8 fragments; feed a virus 7 ejected masses to spawn a new one
 - Mass decays over time above 200 -- stay active or shrink
-- 75 AI bots per room with 4 personality types:
-  - **Grazer** -- passive pellet farmer, avoids conflict
-  - **Hunter** -- aggressive predator, chases players and splits to kill
-  - **Opportunist** -- balanced and context-sensitive, occasional mass ejects
-  - **Coward** -- survival-focused edge-hugger, rarely engages
+- 150 AI players per room with 4 personality types:
+  - **Grazer** (35%) -- passive pellet farmer, avoids conflict
+  - **Hunter** (15%) -- aggressive predator, chases players and splits to kill
+  - **Opportunist** (35%) -- balanced and context-sensitive, occasional mass ejects
+  - **Coward** (15%) -- survival-focused edge-hugger, rarely engages
 - Bots spawn at varied sizes (mass 10--500) for a more natural-feeling lobby
-- Random spawn positions across the 5000x5000 map
+- Safe spawn placement -- new players and bots are dropped at a position clear of existing cells (best of 20 candidate positions) so you never materialize inside a whale
+- 5000x5000 map with multiple independent rooms
 - Death spectating -- camera follows your killer for 5 seconds before the death screen appears
 - Dynamic pellet scaling -- base 750 pellets plus 75 per connected human player, keeping food density healthy as the lobby fills
 - Clumped pellet distribution -- 15% of pellets spawn in clusters around map hotspots for strategic high-value areas
@@ -42,15 +45,17 @@ cargo run
 - Leaderboard, server stats, and viruses sent via reliable stream instead of datagrams to stay within MTU budget
 - Batched pellet events -- spawn and eat events are aggregated into single reliable stream messages (semicolon-delimited spawns, comma-delimited eats) to reduce per-event overhead
 - Client-side prediction with server reconciliation (rollback unconfirmed inputs)
-- Frame-rate-independent exponential smoothing for other players
+- Frame-rate-independent exponential smoothing for other players, with short-range extrapolation (up to 150ms) when snapshots run dry
 - Reconciliation error decay -- corrections from server snapshots are absorbed as exponentially decaying offsets (100ms halflife) rather than snapping, producing smooth visual corrections even under packet loss
 - Pixel-snapped camera -- camera translation is rounded to physical pixels to eliminate sub-pixel jitter on the background grid and static world elements
 - Adaptive interpolation delay (50--200ms, adjusts to measured jitter)
 - Input redundancy (last 3 inputs sent per packet to handle loss)
 - Delta-encoded pellet updates over reliable stream
-- Reconnection with 30-second grace period (preserves your cells)
+- Reconnection with 30-second grace period -- your mass survives the drop (surviving cells are merged into one on reconnect). The client also self-heals: 3 seconds without a snapshot triggers an automatic full reconnect
 - Bandwidth monitoring -- cumulative bytes sent/received tracked via atomics, exposed on debug dashboard
 - Spatial grids for collision detection -- separate grids for player cells, pellets, and ejected mass avoid O(n*m) brute-force checks
+- Bot AI runs off the same spatial grids (no global scans), and bots more than 1500 units from every human go dormant on odd ticks, halving their simulation cost
+- Server-side limits: datagram rate cap (60/s per client), stream message rate limit, room cap, and name/message length caps
 
 **Client Smoothing Architecture**
 
@@ -58,7 +63,7 @@ The client runs a three-layer smoothing system designed for 60fps rendering on a
 
 1. **Own cells** -- predicted locally every frame using the last input direction, then reconciled against server snapshots. Reconciliation errors become decaying offsets (`errX`/`errY` per cell, 100ms halflife) so corrections blend in over several frames instead of causing visible jumps.
 2. **Other players** -- frame-rate-independent exponential smoothing (60ms halflife) interpolates each cell's visual position toward the server target. Combined with an adaptive interpolation buffer (50--200ms delay based on measured jitter), this produces smooth motion even with packet loss.
-3. **Camera** -- follows the mass-weighted centroid of own cells with frame-rate-independent smoothing (40ms halflife), plus zoom smoothing (80ms halflife). The final camera translation is pixel-snapped to eliminate shimmer on the grid.
+3. **Camera** -- follows the mass-weighted centroid of own cells with frame-rate-independent smoothing, plus zoom smoothing. The final camera translation is pixel-snapped to eliminate shimmer on the grid.
 
 All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame-rate-independent.
 
@@ -71,10 +76,11 @@ All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame
 - Score display and peak score on death
 - Network stats: FPS, RTT, packet loss %, interpolation delay
 - Server performance: tick duration, peak tick time, budget %, cell/ejected counts, memory
-- Player and bot counts shown separately in HUD (e.g. "3 players | 72 bots")
+- Player and bot counts shown separately in HUD (e.g. "3 players | 147 bots")
 - Lobby screen with name and room selection
 - Dark theme toggle (persists via localStorage), applies to lobby, game background, and grid
 - Wobble/jelly cell physics for visual flair (layered sine waves, 30 boundary points per cell)
+- On-screen Split / Eject buttons on touch devices
 
 **Debug Dashboard**
 - Available at `/debug` endpoint (clickable link in the in-game HUD)
@@ -91,9 +97,11 @@ All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame
 |-------|--------|
 | **Mouse** | Move toward cursor |
 | **Space** | Split |
-| **W** | Eject mass |
+| **W** | Eject mass (hold to repeat, server-rate-limited) |
 | **Touch** | Drag to move (mobile) |
 | **Split / Eject buttons** | On-screen buttons on touch devices |
+
+**Objective:** grow as large as you can. Eat pellets to grow slowly, eat smaller players to grow fast, and stay away from anything more than ~10% bigger than you. Splitting doubles your reach but halves each cell -- and you cannot merge back for 30 seconds.
 
 ## Browser Support
 
@@ -109,7 +117,7 @@ All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame
 | Component | Technology |
 |-----------|------------|
 | Server | Rust, tokio, wtransport 0.6 |
-| HTTPS | axum + axum-server (TLS) |
+| HTTPS | axum 0.8 + axum-server (TLS via rustls) |
 | Transport | WebTransport over QUIC (datagrams + bidi streams) |
 | Client | Vanilla JS, Canvas 2D, inline in single HTML file |
 | Cert | Self-signed ECDSA, SHA-256 hash pinned via `serverCertificateHashes` |
@@ -124,7 +132,7 @@ Direction + actions       -datagram->  Apply inputs, move cells
   [i8 dir_x, i8 dir_y, u8 actions]    Eat logic (pellets, players, ejected)
   + seq number + snapshot ack          Split/merge/eject physics
   + redundant prior inputs             Virus interaction (pop + feed)
-                                       Bot AI (4 personalities, 75 bots)
+                                       Bot AI (4 personalities, 150 bots)
                                        Mass decay
                                        Dynamic pellet scaling (750 + 75/human)
                                        Build per-client viewport snapshot
@@ -148,15 +156,15 @@ Debug dashboard at /debug              Tick profiling ring buffer (1200 samples)
   bandwidth charts (KB/s)                memory + player tracking
 ```
 
-The server is a single Rust binary (`src/main.rs`, ~2180 lines) with the client (`index.html`, ~1370 lines) embedded at compile time via `include_str!`. No build step for the client. The tick loop extracts lightweight snapshot copies (SnapPlayer/SnapEjected structs) and releases the world mutex before building per-client datagrams, so input readers are not blocked during serialization. Spatial grids accelerate collision checks for player cells, pellets, and ejected mass. See `CLAUDE.md` for the full protocol specification and deployment details.
+The server is a single Rust binary (`src/main.rs`, ~2250 lines) with the client (`index.html`, ~1370 lines) embedded at compile time via `include_str!`. No build step for the client. The tick loop extracts lightweight snapshot copies (SnapPlayer/SnapEjected structs) and releases the world mutex before building per-client datagrams, so input readers are not blocked during serialization. Spatial grids accelerate collision checks for player cells, pellets, and ejected mass. See `CLAUDE.md` for the full protocol specification and deployment details.
 
 ## Configuration
 
 | Env var | Default | Description |
 |---------|---------|-------------|
-| `WT_PORT` | `4433` | WebTransport (QUIC/UDP) port. Production uses 443. |
+| `WT_PORT` | `4433` | WebTransport (QUIC/UDP) port. Injected into the client HTML at startup; production uses 443. |
 | `HTTP_PORT` | `8080` | HTTPS server port |
-| `WT_HOST` | `localhost` | Hostname for self-signed cert SAN |
+| `WT_HOST` | `localhost` | Extra hostname added to the self-signed cert SAN (the cert always also covers `localhost`, `127.0.0.1`, `::1`) |
 
 ## Deployment
 
@@ -164,10 +172,12 @@ The server is a single Rust binary (`src/main.rs`, ~2180 lines) with the client 
 ./deploy.sh    # builds via Docker, uploads binary, restarts server (~45s with warm cache)
 ```
 
-The deploy script cross-compiles for linux/amd64 via Docker, uploads the binary to the GCE VM, and restarts the server. Do not build on the VM directly (e2-micro takes 40+ minutes).
+The deploy script cross-compiles for linux/amd64 via Docker, extracts the binary from the image, uploads it to the GCE VM, keeps a rollback copy of the previous binary, restarts the server, and verifies it came up. Do not build on the VM directly (e2-micro takes 40+ minutes).
 
 For local Docker testing:
 ```bash
 docker build -t webtransport-arena .
-docker run -p 8080:8080 -p 4433:4433/udp webtransport-arena
+docker run -p 8080:8080 -p 4433:4433/udp -e WT_PORT=4433 webtransport-arena
 ```
+
+The image defaults to `WT_PORT=443` (production), so override it when you want the container to listen on 4433 -- the port is baked into the served HTML, so the container port and the published port must match.

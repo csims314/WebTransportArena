@@ -18,7 +18,7 @@
 project/
   Cargo.toml           # binary name: webtransport-chat
   Cargo.lock
-  src/main.rs          # entire server (~2185 lines)
+  src/main.rs          # entire server (~2249 lines)
   index.html           # entire client (inline JS, ~1369 lines)
   Dockerfile           # multi-stage: rust:1.94-slim -> debian:bookworm-slim
   deploy.sh            # production deploy to GCE VM
@@ -94,6 +94,34 @@ target_pellets = PELLET_COUNT + 75 * human_count
 ```
 where `PELLET_COUNT` = 750 (base) and `human_count` is alive, non-bot players. Pellet respawning occurs every 5 ticks (offset `tick % 5 == 2`).
 
+### Safe Spawn Positioning
+
+Both human joins/respawns and bot spawns pick a position with `safe_spawn_pos(players, min_dist)` rather than a plain random point. This avoids spawning a 10-mass cell inside a large player.
+
+```rust
+fn safe_spawn_pos(players: &HashMap<u64, Player>, min_dist: f32) -> (f32, f32) {
+    let margin = 50.0;
+    let min_dist_sq = min_dist * min_dist;
+    // seed best_pos with one random candidate, best_min_d = 0
+    for _ in 0..20 {
+        let x = margin + rand_f32() * (MAP_W - 2.0 * margin);
+        let y = margin + rand_f32() * (MAP_H - 2.0 * margin);
+        // closest = min squared distance to ANY cell of ANY player
+        if closest > min_dist_sq { return (x, y); }   // clear spot, take it
+        if closest > best_min_d { best_min_d = closest; best_pos = (x, y); }
+    }
+    best_pos // best of 20 tries — never fails, just degrades
+}
+```
+
+- 50-unit margin from map edges on every candidate.
+- Distance is measured against **every cell of every player** (humans and bots), squared-distance only (no sqrt).
+- `min_dist` used by call site:
+  - Human join: `200.0`
+  - Human respawn (`!respawn`): `200.0`
+  - Reconnect re-insert (player was purged during grace period): `200.0`
+  - Bot spawn: `150.0`
+
 ### Death and Spectating
 
 When all of a player's cells are eaten:
@@ -103,17 +131,23 @@ When all of a player's cells are eaten:
 4. Dead player's camera follows the killer's view (`spectate_cam` updated each tick from killer's center_of_mass/zoom).
 5. After `SPECTATE_TICKS` (100 = 5s), the player entry is fully removed from the world.
 6. Client shows the death screen after `SPECTATE_DURATION` (5000ms) on its own timer.
-7. "Play Again" sends `!respawn\n` on the reliable stream. Server either resets the existing player entry or re-inserts if expired.
+7. "Play Again" sends `!respawn\n` on the reliable stream. The server picks `safe_spawn_pos(&world.players, 200.0)`, then either:
+   - the player entry still exists and `death_tick > 0` — reset `cells` to a single `START_MASS` cell at the spawn point, clear `death_tick` and `spectate_target`, and zero `last_input_seq`; or
+   - the entry was already removed (spectate window elapsed) — insert a fresh `Player` under the same ID.
+
+   A `!respawn` from a player whose entry exists and is still alive (`death_tick == 0`) is ignored, so it cannot be used to teleport.
 
 ### Bots
 
-The room maintains at least `MIN_PLAYERS` (75) entities. Bots fill empty slots.
+The room maintains at least `MIN_PLAYERS` (150) entities. Bots fill empty slots.
 
 **Bot names**: "Munch", "Blob", "NomNom", "Chomper", "Jelly", "Dot", "Splat", "Goober", "Nibble", "Morsel", "Snack", "Gulp", "Bloop", "Ooze", "Wiggles"
 
+Name is chosen deterministically: `BOT_NAMES[bot_id % BOT_NAMES.len()]`. Bots draw IDs from the same `NEXT_ID` counter as human players, so bot and human IDs interleave. Color is `(bot_id % 12) as u8`, same as humans.
+
 **Starting mass**: Random 10..500 (`START_MASS + rand_f32() * 490.0`).
 
-**Spawn location**: Random position within map bounds (same as human players).
+**Spawn location**: `safe_spawn_pos(players, 150.0)` — see Safe Spawn Positioning above.
 
 **Personality system** (4 types, randomly assigned with weights 35%/15%/35%/15%):
 
@@ -133,9 +167,35 @@ Personality roll: `if roll < 0.35 { 0 } else if roll < 0.50 { 1 } else if roll <
 4. **Seek nearest pellet** within `pellet_range`.
 5. **Wander** in a random direction. Cowards bias toward edges. Hunters and Opportunists spontaneously split 1% of ticks while wandering.
 
-**Bot cleanup**: When total alive players exceeds MIN_PLAYERS, the smallest bot is removed (by total_mass).
+All AI proximity queries go through the spatial grids (`grid.for_nearby` for cells, `pellet_grid.for_nearby` for pellets), never a global scan — this is what makes 150 bots affordable. The grids used are the ones already built earlier in the same tick.
+
+**Bot cleanup**: When total alive players exceeds MIN_PLAYERS, the smallest bot is removed (by total_mass). Its departure is announced as `!event:leave:<name>`.
 
 **Bot name broadcast**: When a bot spawns, `!name:<bot_id>:<bot_name>` is sent via the event broadcast.
+
+**Dormant distant bots**: To keep the tick cheap with 150 bots, bots far from every human run their movement at half rate.
+
+```rust
+// Collected once per tick, before the movement loop
+let human_positions: Vec<(f32, f32)> = players.values()
+    .filter(|p| !p.is_bot && p.death_tick == 0)
+    .map(|p| p.center_of_mass())
+    .collect();
+
+let is_dormant = |p: &Player| -> bool {
+    if !p.is_bot || tick % 2 == 0 { return false; }   // only ever dormant on ODD ticks
+    let (bx, by) = p.center_of_mass();
+    human_positions.iter().all(|&(hx, hy)| {
+        let dx = bx - hx; let dy = by - hy;
+        dx * dx + dy * dy > 1500.0 * 1500.0
+    })
+};
+```
+
+- Threshold: 1500 game units from **every** alive human.
+- Dormant bots `continue` past the whole input/movement/split/eject block for that tick — so they move at 10 Hz instead of 20 Hz.
+- Dormancy affects **movement only**. Bot AI (step 13), eating, merging, and snapshot inclusion are unaffected.
+- Note the empty-iterator case: with no humans in the room, `.all()` on an empty list is `true`, so **all** bots are dormant on odd ticks. This is the desired behavior (nobody is watching).
 
 ---
 
@@ -301,6 +361,23 @@ Key function: `fn key(x: f32, y: f32) -> (i32, i32)` = `((x / GRID_SIZE) as i32,
 
 All grids are rebuilt from scratch each tick (not persistent).
 
+**Zero-allocation queries**: `for_nearby()` takes a closure and invokes it per neighboring entry rather than collecting into a `Vec`. This matters because it is called once per cell per tick for collisions *and* twice per bot per AI evaluation — a returning-Vec version allocates tens of thousands of times per second at 150 bots.
+
+```rust
+fn for_nearby(&self, x: f32, y: f32, mut f: impl FnMut(&(u64, usize))) {
+    let (gx, gy) = Self::key(x, y);
+    for dx in -1..=1 {
+        for dy in -1..=1 {
+            if let Some(v) = self.cells.get(&(gx + dx, gy + dy)) {
+                for item in v { f(item); }
+            }
+        }
+    }
+}
+```
+
+Because the closure borrows `players` immutably, bot AI must read bot state out first, run its queries, then write results back in a separate `get_mut` — see step 13.
+
 ### Position Quantization Functions
 
 ```rust
@@ -323,7 +400,11 @@ The tick loop runs in a dedicated `tokio::spawn` task. It sleeps for `TICK_MS/2`
 
 **`tick_room()` steps in exact order:**
 
-1. **Process inputs + move cells**: For each player, compute target point from center_of_mass + direction * CURSOR_DISTANCE. Move each cell toward target with mass-dependent speed. Launching cells ignore input and decelerate (`speed = SPLIT_LAUNCH_SPEED * launch_ticks / SPLIT_LAUNCH_TICKS`). Clamp to map bounds. Decrement merge_timer. Process edge-triggered split (actions bit 0): sort cells descending by mass, split each eligible cell up to MAX_CELLS. Process level-triggered eject (actions bit 1, with cooldown): find largest cell with enough mass. Clear split flag after processing (`prev_actions &= !1u8`).
+**Early return**: `tick_room()` increments `tick_count` (via `fetch_add`, so the counter still advances), locks the world, and returns immediately if `world.players.is_empty()`. A room with no players does nothing — including spawning bots. Bots only appear once at least one player has joined.
+
+0. **Collect human positions and build the `is_dormant` closure** (see Dormant distant bots above). This must happen before the movement loop.
+
+1. **Process inputs + move cells**: Skip dormant bots entirely. For each remaining player, compute target point from center_of_mass + direction * CURSOR_DISTANCE. Move each cell toward target with mass-dependent speed. Launching cells ignore input and decelerate (`speed = SPLIT_LAUNCH_SPEED * launch_ticks / SPLIT_LAUNCH_TICKS`). Clamp to map bounds. Decrement merge_timer. Process edge-triggered split (actions bit 0): sort cells descending by mass, split each eligible cell up to MAX_CELLS. Process level-triggered eject (actions bit 1, with cooldown): find largest cell with enough mass. Clear split flag after processing (`prev_actions &= !1u8`).
 
 2. **Add new cells from splits** to their players. Extend world.ejected with new ejected mass.
 
@@ -334,6 +415,8 @@ The tick loop runs in a dedicated `tokio::spawn` task. It sleeps for `TICK_MS/2`
 5. **Build spatial grid** for player cells.
 
 6. **Player eating player**: Using spatial grid, find cross-player cell pairs where eater radius > victim radius * EAT_RATIO and distance < eater_radius - victim_radius * EAT_OVERLAP. Capture killer positions BEFORE removing cells. Transfer mass. Remove eaten cells. Mark players with no cells as dead (set death_tick, spectate_target, spectate_cam from pre-captured killer positions). Send kill events (`!event:eat:`) and death events (`!dead:`) on broadcast. Update spectate cameras for all dead players each tick. Remove players dead longer than SPECTATE_TICKS.
+
+   *Steps 7 through 18 run inside a block that destructures the world once — `let World { players, pellets, ejected, viruses } = &mut *world;` — so those four collections can be borrowed mutably at the same time. The `grid` from step 5 outlives this scope and stays available to step 15.*
 
 7. **Pellet consumption**: Build PelletGrid. Check player cells against nearby pellets. Eat if distance_sq < (cell_radius + PELLET_RADIUS)^2. Collect all eaten pellet IDs, sort and dedup, then broadcast as a single batched message `!pellet:eat:<id>,<id>,<id>,...`. Remove eaten pellets.
 
@@ -349,9 +432,9 @@ The tick loop runs in a dedicated `tokio::spawn` task. It sleeps for `TICK_MS/2`
 
 13. **Respawn viruses** (every 10 ticks, offset `tick % 10 == 4`): Refill to VIRUS_COUNT (30).
 
-14. **Bot lifecycle**: Spawn bots to maintain MIN_PLAYERS (75) alive entities. Remove excess bots (smallest by total_mass) when humans push count over.
+14. **Bot lifecycle**: Spawn bots while `players.len() < MIN_PLAYERS` (150). Each new bot gets a `safe_spawn_pos(players, 150.0)` position, a random personality, a random initial wander direction and wander timer, and randomized starting mass. Remove excess bots (smallest by total_mass, one per tick) when humans push the alive count over MIN_PLAYERS.
 
-15. **Bot AI**: Compute target direction and actions for each bot (see Bot section above).
+15. **Bot AI**: Compute target direction and actions for each alive bot using the spatial grids built in step 5 and step 7 (see Bot section above). State is read out of `players` immutably, queries run, then results are written back with a separate `get_mut` — the `for_nearby` closures hold an immutable borrow of `players`. Bots with `ai_cooldown > 1` just decrement and skip evaluation.
 
 16. **Build leaderboard** (every 5 ticks, offset `tick % 5 == 3`): Top 10 by total mass. Sent via reliable broadcast as `!leaders:<id_u16>:<mass_u32>;...`.
 
@@ -368,7 +451,7 @@ The tick loop runs in a dedicated `tokio::spawn` task. It sleeps for `TICK_MS/2`
 1. Accept WebTransport connection, accept bidirectional stream.
 2. Read first line (with 4096-byte read buffer, MAX_STREAM_BUFFER cap on leftover). If `!reconnect:<token>`, look up session and restore. Otherwise parse `!room:<name>:<player_name>`.
 3. Sanitize names (strip `:`, `;`, `\n`, `\r`; cap lengths).
-4. Create or get room. Insert player into world. Create ClientHandle with watch channel.
+4. Create or get room. Insert player into world at `safe_spawn_pos(&world.players, 200.0)` with color `(id % 12)`. Create ClientHandle with watch channel and a fresh generation.
 5. Generate session token: `hex(SHA256("{id}:{nanos}")[..16])`.
 6. Send `!id:<id>:<token>\n`.
 7. Send bulk pellet data: `!pellets:id:x:y:color;id:x:y:color;...\n` (positions as `{:.0}` for integer formatting).
@@ -385,9 +468,12 @@ The tick loop runs in a dedicated `tokio::spawn` task. It sleeps for `TICK_MS/2`
 
 - Client sends `!reconnect:<token>\n` as first stream message.
 - Server looks up session by token. If found and grace period not expired, restores player ID and room.
-- Reconnected player's cells are merged into a single cell (center of mass, total mass).
+- If the player entry still exists, its cells are merged into a single cell at the center of mass carrying the total mass. If the entry was already purged, a fresh `Player` is inserted at `safe_spawn_pos(&world.players, 200.0)`.
+- `session.disconnected_tick` is cleared back to `None`.
 - A fresh ClientHandle and generation are created.
+- The reply is `!id:<old_id>:<same_token>\n` — the token is reused, not regenerated.
 - Grace period: `RECONNECT_GRACE_TICKS` (600 = 30s) after disconnect, player is removed from world.
+- Unknown token: server replies `!error:invalid_token\n` and closes. The client clears `sessionToken` on any `!error:` and falls back to a fresh `!room:` join on the next attempt.
 
 ### Client Timeout
 
@@ -516,7 +602,7 @@ const MAX_CHAT_MSG_LEN: usize = 200;
 const MAX_STREAM_BUFFER: usize = 65536;
 const STREAM_MSG_RATE_TICKS: u32 = 4;       // 200ms between chat messages
 
-const MIN_PLAYERS: usize = 75;              // bot target count
+const MIN_PLAYERS: usize = 150;             // bot target count (bots fill up to this)
 
 const TICK_LOG_CAP: usize = 1200;           // 60 seconds of samples
 ```
@@ -1056,14 +1142,90 @@ Key details:
 
 ## 9. deploy.sh
 
-Production deployment script. 4 steps:
+Production deployment script — `#!/bin/bash` with `set -e`. This is the **only** supported way to deploy. Never `cargo build` on the VM (e2-micro takes 40+ minutes).
 
-1. **Docker build**: `docker build --platform linux/amd64 -t webtransport-arena-amd64 .` (cross-compile for x86_64 VM). Filters output to show only DONE/naming/error lines.
-2. **Extract binary**: Create temp container, `docker cp` the binary out, verify architecture with `file` (must be x86-64).
-3. **Upload**: `gcloud compute scp` binary to `/tmp/webtransport-chat` on VM.
-4. **Swap + restart**: SSH in, kill old process (PID file at `/tmp/wt-server.pid`), wait 2s, remove old binary and PEM files, copy binary to `/home/ubuntu/WebTransportArena/target/release/webtransport-chat`, chmod +x, start with `sudo WT_PORT=443 nohup`, write new PID file, wait 3s, show logs.
+Variables at the top:
 
-Clean up local binary after upload. Print total time.
+```bash
+PROJECT="webtransport-arena"
+ZONE="us-central1-a"
+VM="webtransport-arena"
+REMOTE_BIN="/home/ubuntu/WebTransportArena/target/release/webtransport-chat"
+```
+
+Each of the 4 steps is timed individually and a total is printed at the end.
+
+**1/4 Docker build**: `docker build --platform linux/amd64 -t webtransport-arena-amd64 .` — cross-compiles for the x86_64 VM. Output is filtered to the last 3 lines matching `DONE|naming|error|Error`.
+
+**2/4 Extract binary**: `docker rm -f tmp` (ignoring failure), `docker create --platform linux/amd64 --name tmp`, `docker cp tmp:/usr/local/bin/webtransport-chat ./webtransport-chat`, `docker rm tmp`. Then a hard architecture guard: `file ./webtransport-chat | grep -q x86-64 || { echo "ERROR: wrong arch"; exit 1; }`.
+
+**3/4 Upload**: `gcloud compute scp ./webtransport-chat ${VM}:/tmp/webtransport-chat --zone --project`.
+
+**4/4 Swap + restart**: one `gcloud compute ssh --command="..."` running a `set -e` script on the VM. The details here are all load-bearing — each guards against a failure mode that has actually occurred:
+
+```sh
+set -e
+
+# Stop the running server. The pid file can be stale (or written by a
+# different user), so fall back to matching the process name. Match on the
+# NAME only -- never 'pkill -f webtransport', which also matches this SSH
+# command and would kill the session. Kernel truncates comm to 15 chars.
+if [ -f /tmp/wt-server.pid ]; then
+  sudo kill $(cat /tmp/wt-server.pid) 2>/dev/null || true
+fi
+sudo pkill '^webtransport-ch' 2>/dev/null || true
+for i in $(seq 1 15); do
+  pgrep '^webtransport-ch' >/dev/null 2>&1 || break
+  sleep 1
+done
+sudo pkill -9 '^webtransport-ch' 2>/dev/null || true
+sleep 1
+if pgrep '^webtransport-ch' >/dev/null 2>&1; then
+  echo 'ERROR: could not stop the running server'; exit 1
+fi
+
+# Keep the outgoing binary so a failed rollout can be rolled back. The old
+# process holds a deleted inode once we rm, so this is the only copy.
+sudo cp ${REMOTE_BIN} /home/ubuntu/wt-server-previous 2>/dev/null || true
+sudo rm -f ${REMOTE_BIN} /tmp/wt-cert.pem /tmp/wt-key.pem
+sudo cp /tmp/webtransport-chat ${REMOTE_BIN}
+sudo chmod +x ${REMOTE_BIN}
+
+# Stale /tmp files may be owned by a different user from an earlier deploy,
+# so clear them as root. The redirect must also run under sudo -- otherwise
+# the calling shell performs it as the SSH user and fails on a root-owned log.
+sudo rm -f /tmp/wt-server.log /tmp/wt-server.pid
+cd /home/ubuntu/WebTransportArena
+sudo sh -c 'WT_PORT=443 nohup ./target/release/webtransport-chat > /tmp/wt-server.log 2>&1 & echo $! > /tmp/wt-server.pid'
+sleep 3
+
+# Verify it actually came up; the old script reported success unconditionally.
+NEWPID=$(cat /tmp/wt-server.pid 2>/dev/null)
+if [ -n "$NEWPID" ] && sudo kill -0 "$NEWPID" 2>/dev/null; then
+  echo "server running (pid $NEWPID)"
+  sudo tail -5 /tmp/wt-server.log
+else
+  echo 'ERROR: server failed to start'
+  sudo cat /tmp/wt-server.log 2>/dev/null
+  exit 1
+fi
+```
+
+(Inside the actual `--command="..."` double-quoted string, every `$` and inner `"` is backslash-escaped so the VM's shell expands them, not the local one.)
+
+Finally: `rm -f ./webtransport-chat` locally, then print `=== Deployed in ${TOTAL}s ===`.
+
+**Why each shutdown detail matters:**
+
+| Detail | Reason |
+|---|---|
+| PID file first, then name match | The PID file can be stale or owned by a different user from an earlier deploy, so it cannot be the only mechanism. |
+| `pkill '^webtransport-ch'` — name only, never `pkill -f` | `-f` matches the full command line, which includes the `gcloud compute ssh --command` string itself. Using `-f` kills the deploying SSH session mid-deploy. The `^webtransport-ch` anchor matches the kernel's 15-char truncated `comm`. |
+| 15x1s wait loop, then `pkill -9`, then a `pgrep` check that `exit 1`s | Give the process a chance to release the UDP socket before escalating; refuse to install a new binary while the old one still holds the port. |
+| `sudo cp ${REMOTE_BIN} /home/ubuntu/wt-server-previous` before `rm` | Once the binary is removed the running process holds the only copy via a deleted inode. Saving it first is what makes rollback possible. |
+| `sudo sh -c '... > /tmp/wt-server.log ...'` | The redirect must be performed by root. Doing `sudo cmd > /tmp/wt-server.log` instead makes the *calling* shell open the file as the SSH user, which fails when the log is owned by root from a previous deploy. The `echo $! > /tmp/wt-server.pid` is inside the same `sh -c` for the same reason. |
+| `rm -f /tmp/wt-cert.pem /tmp/wt-key.pem` | The server rewrites these on startup; if they are owned by a previous run's user the write fails and startup aborts. |
+| `kill -0 "$NEWPID"` verification, dumping the log and `exit 1` on failure | The previous version of this script printed success unconditionally, so a server that crashed on startup looked like a clean deploy. |
 
 GCP project: `webtransport-arena`, zone: `us-central1-a`, VM: `webtransport-arena`.
 
@@ -1074,10 +1236,19 @@ GCP project: `webtransport-arena`, zone: `us-central1-a`, VM: `webtransport-aren
 - **VM**: GCE `webtransport-arena`, zone `us-central1-a`, project `webtransport-arena`, IP `34.10.23.32`.
 - **Firewall**: TCP 8080 (HTTPS), UDP 443 (QUIC).
 - **Binary path**: `/home/ubuntu/WebTransportArena/target/release/webtransport-chat`
-- **PID file**: `/tmp/wt-server.pid`
-- **Logs**: `/tmp/wt-server.log`
+- **Previous binary (rollback copy)**: `/home/ubuntu/wt-server-previous`, written by `deploy.sh` immediately before the swap
+- **PID file**: `/tmp/wt-server.pid` (written by root inside `sudo sh -c`)
+- **Logs**: `/tmp/wt-server.log` (root-owned; read with `sudo tail`)
+- **Temp certs**: `/tmp/wt-cert.pem`, `/tmp/wt-key.pem` — regenerated on every startup, removed by `deploy.sh` before restart
 - **Never build on VM** (e2-micro takes 40+ minutes).
-- **Never `pkill -f webtransport`** over SSH (matches the SSH command itself).
+- **Never `pkill -f webtransport`** over SSH — `-f` matches the SSH command's own command line and kills the session. Match the process name only: `pkill '^webtransport-ch'`.
+- **Rollback**: `sudo cp /home/ubuntu/wt-server-previous ${REMOTE_BIN}` then restart the same way `deploy.sh` does.
+
+Viewing logs:
+
+```bash
+gcloud compute ssh webtransport-arena --zone=us-central1-a --command="sudo tail -f /tmp/wt-server.log"
+```
 
 ---
 
@@ -1132,7 +1303,7 @@ The `drawChart()` helper draws generic line charts with grid lines, threshold li
 
 10. **Eject is level-triggered** -- as long as bit 1 is set and cooldown is 0, eject fires. Cooldown resets to EJECT_COOLDOWN_TICKS (5).
 
-11. **Spawn positions**: Random for both new players and respawns. New player: `PELLET_RADIUS + rand_f32() * (MAP - 2*PELLET_RADIUS)`. Respawn: `50 + rand_f32() * (MAP - 100)`.
+11. **Spawn positions are collision-aware, not plain random**: every join, respawn, reconnect-reinsert, and bot spawn calls `safe_spawn_pos(&world.players, min_dist)`, which tries up to 20 random points (50-unit map margin) and returns the first one further than `min_dist` from every existing player cell, falling back to the best of the 20. `min_dist` is 200 for humans, 150 for bots. It never fails — with a crowded map it just returns the least-bad candidate.
 
 12. **Player color**: `(id % 12) as u8`. Deterministic from player ID.
 
@@ -1194,4 +1365,14 @@ The `drawChart()` helper draws generic line charts with grid lines, threshold li
 
 41. **Bot count in stats**: The `!stats:` message includes a 9th field for alive bot count, allowing the client HUD to display player and bot counts separately. The client parses this with `parseInt(p[8]) || 0` for backward compatibility.
 
-42. **75 bots**: MIN_PLAYERS is 75, significantly populating the world. Bot spawn uses `while total < MIN_PLAYERS && players.len() < MIN_PLAYERS` to avoid exceeding the target.
+42. **150 bots**: `MIN_PLAYERS` is 150, heavily populating the world. The spawn condition in the source is written as `while total + (players.len() - total) < MIN_PLAYERS && players.len() < MIN_PLAYERS`, whose left operand algebraically reduces to `players.len()` — both halves are the same condition. Keep the effective behavior: fill until `players.len() == MIN_PLAYERS`. Note the count is over **all** player entries including those in the spectate window, not just alive ones.
+
+43. **Dormant distant bots**: bots more than 1500 units from every alive human skip the movement block on odd ticks (`tick % 2 != 0`), halving their effective movement rate. This is the single biggest reason 150 bots fit in the 50ms budget. Their AI, eating, and snapshot visibility are unaffected — only movement is throttled. With zero humans in the room every bot is dormant on odd ticks, since `.all()` over an empty list is `true`.
+
+44. **Bot AI uses spatial queries, never global scans**: flee, chase, and pellet-seek all go through `for_nearby` on the grids built earlier in the tick. A global scan per bot would be O(bots x cells) and blow the tick budget at this bot count.
+
+45. **`for_nearby` is callback-based, not Vec-returning**: it invokes an `FnMut` per neighbor instead of collecting. This keeps the hot collision and AI paths allocation-free. The consequence is a borrow-checker constraint: the closure holds `&players`, so bot AI must read state out, run queries, and write back through a separate `get_mut` in a later statement.
+
+46. **An empty room ticks but simulates nothing**: `tick_room()` still increments `tick_count` and then returns early when `world.players.is_empty()`. Bots are therefore not spawned into a room nobody has joined — the first human join is what starts bot population.
+
+47. **Bots share the human ID space**: bot IDs come from the same `NEXT_ID` counter, so IDs interleave and nothing in the protocol distinguishes a bot from a human. The client only learns the split from the `!stats:` message's separate client/bot counts.
