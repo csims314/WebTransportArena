@@ -1,3 +1,7 @@
+// Forest-run simulation. Currently compiled alongside the agar simulation while the
+// crossover is wired up; agar's mass model is what `tick_room()` still runs.
+mod sim;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
