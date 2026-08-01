@@ -1,3 +1,4 @@
 /target
 *.key
 /state
+/.dev-cert

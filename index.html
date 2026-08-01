@@ -75,6 +75,19 @@
       display: none; text-align: center;
     }
     #status.error { color: #f66; }
+    /* Class picker */
+    #classPicker { display: flex; gap: 6px; margin: 4px 0 2px; flex-wrap: wrap; justify-content: center; }
+    #classPicker button {
+      width: 46px; height: 46px; font-size: 20px; cursor: pointer; line-height: 1;
+      background: #fff; border: 2px solid #ccc; border-radius: 8px; padding: 0;
+      transition: border-color 0.15s, transform 0.1s;
+    }
+    #classPicker button:hover { transform: translateY(-2px); }
+    #classPicker button.sel { border-color: #4CAF50; background: #eaf7ea; }
+    .class-desc { font-size: 13px !important; min-height: 34px; max-width: 260px; margin: 0 auto 4px; }
+    .class-desc b { color: #4CAF50; }
+    body.dark #classPicker button { background: #2a2a3e; border-color: #444; }
+    body.dark #classPicker button.sel { border-color: #4CAF50; background: #23352a; }
   </style>
 </head>
 <body>
@@ -90,8 +103,10 @@
     <p>Move with mouse | Space to split | W to eject mass</p>
     <input id="nameInput" placeholder="Your name" autocomplete="off" autofocus>
     <input id="roomInput" placeholder="Room (default)" value="default">
+    <div id="classPicker"></div>
+    <p id="classDesc" class="class-desc"></p>
     <button id="joinBtn">Play</button>
-    <p class="hint"><kbd>Space</kbd> split &middot; <kbd>W</kbd> eject mass &middot; mouse to move</p>
+    <p class="hint"><kbd>Space</kbd> split &middot; <kbd>W</kbd> eject mass &middot; <kbd>Q</kbd> ability &middot; mouse to move</p>
   </div>
 
   <div id="death">
@@ -124,7 +139,7 @@
     ];
 
     // Entity type tags (must match server — viruses, leaderboard, stats moved to reliable stream)
-    const E_END = 0, E_CELL = 1, E_EJECTED = 4, E_SELF = 7;
+    const E_END = 0, E_CELL = 1, E_EJECTED = 4, E_SELF = 7, E_SELF_ABILITY = 8;
 
     // --- Theme ---
     let darkMode = localStorage.getItem("darkMode") === "true";
@@ -160,6 +175,9 @@
 
     // Interpolation buffer
     const interpBuffer = [];
+    // How remote entities were positioned this frame — interpolated from the
+    // buffer vs fallen back to exponential smoothing. Surfaced in the HUD.
+    const interpStats = {interpolated: 0, smoothed: 0, bufferDepth: 0};
     let smoothRtt = 0, lastSnapTime = 0, smoothInterval = TICK_MS, smoothJitter = 0;
     let interpDelay = 100, clockOffset = null;
     let lastProcessedTick = 0, packetCount = 0, lostPackets = 0;
@@ -173,6 +191,38 @@
     // Viruses (from reliable stream, updated every ~1s)
     let reliableViruses = []; // [{x, y}]
 
+    // Storm safe zone (from reliable stream at 2Hz; eased locally between updates).
+    // null until the first !storm: arrives — nothing is drawn before then.
+    let storm = null; // {cx, cy, r, tcx, tcy, tr, timer}
+    // Must match the server's STORM_R_SPEED / STORM_C_SPEED / STORM_MIN_RADIUS
+    const STORM_R_SPEED = 13, STORM_C_SPEED = 11; // units per 50ms tick
+    const STORM_MIN_RADIUS = 400;
+    const NOVA_RADIUS = 420; // must match the server
+
+    // Classes — ids and costs MUST match the server's CLASS_* / ability_cost_frac().
+    // Abilities are server-authoritative and not locally predicted, so this table is
+    // display only; the server is the one that decides whether a cast happened.
+    const CLASSES = [
+      {id: 0, name: "Wizard",      emoji: "🧙", ability: "Blink",      desc: "Teleport toward the cursor",       cost: "9%"},
+      {id: 1, name: "Tank",        emoji: "🛡️", ability: "Bulwark",    desc: "Cannot be eaten for 3s",           cost: "13%"},
+      {id: 2, name: "Glass Cannon",emoji: "💥", ability: "Dash",       desc: "2.1x speed for 2s",                cost: "16%"},
+      {id: 3, name: "Cryomancer",  emoji: "❄️", ability: "Frost Nova", desc: "Slow every rival nearby for 2.5s", cost: "10%"},
+      {id: 4, name: "Ranger",      emoji: "🏹", ability: "Recall",     desc: "Yank your split cells together",   cost: "7%"}
+    ];
+    const ABILITY_COOLDOWN_TICKS = 160;
+    let selectedClass = 0;
+    // Latest ability state from the server: {classId, cd, dash, slow, invuln}
+    let selfAbility = null;
+    // Frost Nova blasts to draw: {x, y, time}
+    const novaFx = [];
+    // playerId -> classId, from the reliable stream. Lets you read an enemy's class
+    // before they cast, which is the whole point of having classes to play around.
+    const classCache = new Map();
+    function classEmoji(playerId) {
+      const c = classCache.get(playerId);
+      return c === undefined ? "" : (CLASSES[c] ? CLASSES[c].emoji : "");
+    }
+
     // Hold buffers for staggered data — persists last received data across ticks that omit it
     let heldEjected = []; // [{x, y, radius, color}]
 
@@ -183,8 +233,11 @@
     // Self-state from snapshot
     let selfState = null; // {id, lastInputSeq, cellCount}
 
-    // Predicted own cells (prediction runs at display rate in render loop)
-    let myCells = []; // [{x, y, errX, errY, mass, radius}]
+    // Predicted own cells. Prediction runs in fixed server-sized steps in the
+    // render loop; px/py hold the previous step so display can interpolate.
+    let myCells = []; // [{x, y, px, py, errX, errY, mass, radius}]
+    let predictAccum = 0;
+    const MAX_PREDICT_STEPS = 5; // cap catch-up after a tab stall
     const inputBuffer = []; // [{seq, dirX, dirY, mask}]
     const inputSendTimes = new Map();
 
@@ -216,8 +269,9 @@
     function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
     function massToRadius(m) { return Math.sqrt(m) * RADIUS_FACTOR; }
 
-    // Move cells toward a target point (must match server logic exactly)
-    // scale=1.0 for a full tick, <1.0 for fractional frame-rate-independent prediction
+    // Move cells toward a target point (must match server logic exactly).
+    // Always called with scale=1.0 — a whole server tick. Fractional steps drift,
+    // because the server re-derives its distance damping every discrete tick.
     function moveCellsToTarget(cells, dirX, dirY, scale) {
       if (scale === undefined) scale = 1.0;
       if (cells.length === 0) return;
@@ -239,6 +293,20 @@
           c.y = clamp(c.y + (dy / dist) * spd, c.radius, MAP_H - c.radius);
         }
       }
+    }
+
+    // One fixed step of the local simulation, used by BOTH live prediction and
+    // reconciliation replay so the two can never drift apart. mask carries the
+    // action bits for the step being replayed.
+    //
+    // Agar's two actions are deliberately not predicted locally: split creates
+    // cells whose ids are assigned by the server, and ejected mass is a
+    // server-owned entity — both resolve on the next snapshot, and neither is
+    // latency-sensitive enough to be worth mispredicting. A game with
+    // instantaneous local actions (dash, ability, fire) hooks them in here, and
+    // gets them replayed for free.
+    function applyInputStep(cells, dirX, dirY, mask) {
+      moveCellsToTarget(cells, dirX, dirY);
     }
 
     function darkenColor(hex, factor) {
@@ -315,6 +383,7 @@
       if (e.target.tagName === "INPUT") return;
       if (e.key === " ") { actionFlags |= 1; e.preventDefault(); }
       if (e.key.toLowerCase() === "w") { ejectHeld = true; e.preventDefault(); }
+      if (e.key.toLowerCase() === "q") { actionFlags |= 4; e.preventDefault(); } // class ability
     });
     document.addEventListener("keyup", (e) => {
       if (e.key.toLowerCase() === "w") ejectHeld = false;
@@ -323,11 +392,14 @@
     // --- Touch input ---
     const isTouchDevice = 'ontouchstart' in window;
     const TOUCH_BTN_R = 40, TOUCH_BTN_MARGIN = 30;
-    let splitBtnPos = null, ejectBtnPos = null;
+    let splitBtnPos = null, ejectBtnPos = null, abilityBtnPos = null;
 
     function updateTouchBtnPositions() {
       splitBtnPos = { x: TOUCH_BTN_MARGIN + TOUCH_BTN_R, y: canvas.height - TOUCH_BTN_MARGIN - TOUCH_BTN_R };
       ejectBtnPos = { x: canvas.width - TOUCH_BTN_MARGIN - TOUCH_BTN_R, y: canvas.height - TOUCH_BTN_MARGIN - TOUCH_BTN_R };
+      // Ability sits above split. The ability HUD badge doubles as its face, so
+      // drawTouchButtons deliberately doesn't draw a circle here.
+      abilityBtnPos = { x: splitBtnPos.x, y: splitBtnPos.y - TOUCH_BTN_R * 2 - 18 };
     }
 
     function hitButton(tx, ty, btn) {
@@ -349,6 +421,8 @@
       for (const touch of e.changedTouches) {
         if (splitBtnPos && hitButton(touch.clientX, touch.clientY, splitBtnPos)) {
           actionFlags |= 1;
+        } else if (abilityBtnPos && hitButton(touch.clientX, touch.clientY, abilityBtnPos)) {
+          actionFlags |= 4;
         } else if (ejectBtnPos && hitButton(touch.clientX, touch.clientY, ejectBtnPos)) {
           ejectHeld = true;
         }
@@ -360,6 +434,7 @@
       // Use first non-button touch for movement direction
       for (const touch of e.touches) {
         if (splitBtnPos && hitButton(touch.clientX, touch.clientY, splitBtnPos)) continue;
+        if (abilityBtnPos && hitButton(touch.clientX, touch.clientY, abilityBtnPos)) continue;
         if (ejectBtnPos && hitButton(touch.clientX, touch.clientY, ejectBtnPos)) continue;
         const mx = touch.clientX - canvas.width / 2;
         const my = touch.clientY - canvas.height / 2;
@@ -395,8 +470,8 @@
       clientTickHandle = setInterval(() => {
         if (!dgWriter || myId === null) return;
         inputSeq++;
-        const actions = (actionFlags & 1) | (ejectHeld ? 2 : 0);
-        actionFlags &= ~1; // clear edge-triggered split
+        const actions = (actionFlags & 5) | (ejectHeld ? 2 : 0);
+        actionFlags &= ~5; // clear edge-triggered split + ability
 
         const dirX = Math.round(clamp(targetDirX * 127, -127, 127));
         const dirY = Math.round(clamp(targetDirY * 127, -127, 127));
@@ -421,7 +496,7 @@
         inputBuffer.push({seq: inputSeq, dirX: targetDirX, dirY: targetDirY, mask: actions});
         inputSendTimes.set(inputSeq, performance.now());
 
-        // Prediction now runs in render() at display rate — not here
+        // Prediction runs in render(), in fixed TICK_MS steps — not here
 
         while (inputBuffer.length > 200) inputBuffer.shift();
         for (const [s] of inputSendTimes) { if (s < inputSeq - 200) inputSendTimes.delete(s); }
@@ -440,6 +515,7 @@
       const cells = [];
       let ejected = null; // null = section absent (odd tick), [] = present but empty
       let self_state = null;
+      let self_ability = null;
 
       while (off < raw.byteLength) {
         const etype = view.getUint8(off); off += 1;
@@ -474,11 +550,19 @@
           const lastInputSeq = view.getUint32(off, true); off += 4;
           const cellCount = view.getUint16(off, true); off += 2;
           self_state = {id: pid, lastInputSeq, cellCount};
+        } else if (etype === E_SELF_ABILITY) {
+          // 6 bytes: [u8 class_id, u16 ability_cd, u8 dash, u8 slow, u8 invuln]
+          const classId = view.getUint8(off); off += 1;
+          const cd = view.getUint16(off, true); off += 2;
+          const dash = view.getUint8(off); off += 1;
+          const slow = view.getUint8(off); off += 1;
+          const invuln = view.getUint8(off); off += 1;
+          self_ability = {classId, cd, dash, slow, invuln};
         } else {
           off += count * perEntity; // skip unknown
         }
       }
-      return {tick, camX: sCamX, camY: sCamY, zoom: sZoom, cells, ejected, self_state};
+      return {tick, camX: sCamX, camY: sCamY, zoom: sZoom, cells, ejected, self_state, self_ability};
     }
 
     let _snapCount = 0, _lastDeathSnapLog = 0;
@@ -497,6 +581,7 @@
 
       // Update hold buffers for staggered data (null = section absent, [] = present but empty)
       if (snap.ejected !== null) heldEjected = snap.ejected;
+      if (snap.self_ability) selfAbility = snap.self_ability;
 
       // Update visual targets for other players' cells
       const seenCells = new Set();
@@ -559,17 +644,22 @@
 
           // Rebuild from server state
           myCells = serverCells.map(c => ({
-            x: c.x, y: c.y, errX: 0, errY: 0,
+            x: c.x, y: c.y, px: c.x, py: c.y, errX: 0, errY: 0,
             mass: c.radius * c.radius / (RADIUS_FACTOR * RADIUS_FACTOR),
             radius: c.radius, color: c.color, cellId: c.cellId
           }));
 
-          // Replay unconfirmed inputs
+          // Replay unconfirmed inputs through the same step function live
+          // prediction uses — including their action bits, which were
+          // previously dropped.
           const confirmed = snap.self_state.lastInputSeq;
           while (inputBuffer.length && inputBuffer[0].seq <= confirmed) inputBuffer.shift();
           for (const inp of inputBuffer) {
-            moveCellsToTarget(myCells, inp.dirX, inp.dirY);
+            for (const c of myCells) { c.px = c.x; c.py = c.y; }
+            applyInputStep(myCells, inp.dirX, inp.dirY, inp.mask);
           }
+          // Replay consumed whole ticks — start the next frame's interpolation clean.
+          predictAccum = 0;
 
           // Error decay: absorb reconciliation correction as decaying offset
           for (const c of myCells) {
@@ -679,6 +769,64 @@
       ctx.lineWidth = 8;
       ctx.strokeRect(0, 0, MAP_W, MAP_H);
       ctx.restore();
+    }
+
+    // Ease the storm toward its target between the server's 2Hz updates, using the
+    // same per-tick caps the server applies so the edge tracks it closely.
+    function updateStorm(dt) {
+      if (!storm) return;
+      const steps = dt / TICK_MS;
+      const ease = (cur, tgt, perTick) => {
+        const d = tgt - cur;
+        return cur + Math.sign(d) * Math.min(Math.abs(d), perTick * steps);
+      };
+      storm.r = ease(storm.r, storm.tr, STORM_R_SPEED);
+      storm.cx = ease(storm.cx, storm.tcx, STORM_C_SPEED);
+      storm.cy = ease(storm.cy, storm.tcy, STORM_C_SPEED);
+      storm.timer = Math.max(0, storm.timer - steps);
+    }
+
+    function inStorm(x, y) {
+      if (!storm) return false;
+      const dx = x - storm.cx, dy = y - storm.cy;
+      return dx * dx + dy * dy > storm.r * storm.r;
+    }
+
+    // Draws in WORLD space — call inside the camera transform. Tints everything
+    // outside the safe zone by filling a screen-sized rect with the circle punched
+    // out (evenodd), then outlines the edge.
+    function drawStorm() {
+      if (!storm) return;
+      const halfW = canvas.width / 2 / zoom, halfH = canvas.height / 2 / zoom;
+      const left = camX - halfW, top = camY - halfH;
+      const w = halfW * 2, h = halfH * 2;
+      // Nothing to shade if the zone still covers the whole view
+      const cornerDist = Math.hypot(
+        Math.max(Math.abs(left - storm.cx), Math.abs(left + w - storm.cx)),
+        Math.max(Math.abs(top - storm.cy), Math.abs(top + h - storm.cy))
+      );
+      if (cornerDist > storm.r) {
+        ctx.beginPath();
+        ctx.rect(left, top, w, h);
+        ctx.arc(storm.cx, storm.cy, storm.r, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(150, 60, 220, 0.22)";
+        ctx.fill("evenodd");
+      }
+      ctx.beginPath();
+      ctx.arc(storm.cx, storm.cy, storm.r, 0, Math.PI * 2);
+      ctx.strokeStyle = "#c78bff";
+      ctx.lineWidth = 4 / zoom;
+      ctx.stroke();
+      // Target ring — where the edge is heading, so you can move early
+      if (storm.tr < storm.r - 1) {
+        ctx.beginPath();
+        ctx.arc(storm.tcx, storm.tcy, storm.tr, 0, Math.PI * 2);
+        ctx.strokeStyle = "rgba(199, 139, 255, 0.5)";
+        ctx.lineWidth = 2 / zoom;
+        ctx.setLineDash([12 / zoom, 10 / zoom]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
     }
 
     function drawCell(x, y, radius, colorIdx, name, showName, cellId, time) {
@@ -792,8 +940,9 @@
         }
         ctx.fillStyle = isSelf ? "#ffff44" : "#fff";
         const name = nameCache.get(entry.id) || `Player ${entry.id}`;
+        const em = classEmoji(entry.id);
         ctx.textAlign = "left";
-        ctx.fillText(`${rank}. ${name}`, x + 12, ey + 16);
+        ctx.fillText(`${rank}. ${em}${name}`, x + 12, ey + 16);
         ctx.textAlign = "right";
         ctx.fillText(Math.round(entry.mass), x + w - 12, ey + 16);
       }
@@ -814,6 +963,30 @@
       // Map boundary
       ctx.strokeStyle = "#fff";
       ctx.strokeRect(mx, my, MAP_W * scale, MAP_H * scale);
+
+      // Storm: current edge solid, next target dashed — this is how you decide
+      // which way to run, so it matters more here than anywhere else on screen.
+      if (storm) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(mx, my, size, size);
+        ctx.clip();
+        ctx.beginPath();
+        ctx.arc(mx + storm.cx * scale, my + storm.cy * scale, storm.r * scale, 0, Math.PI * 2);
+        ctx.strokeStyle = "#c78bff";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        if (storm.tr < storm.r - 1) {
+          ctx.beginPath();
+          ctx.arc(mx + storm.tcx * scale, my + storm.tcy * scale, storm.tr * scale, 0, Math.PI * 2);
+          ctx.strokeStyle = "rgba(199, 139, 255, 0.6)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        ctx.restore();
+      }
 
       // Own position
       if (myCells.length > 0) {
@@ -896,7 +1069,7 @@
       ctx.font = "11px monospace"; ctx.textAlign = "left";
       ctx.fillStyle = "#0f0";
       ctx.fillText(`FPS: ${fps} | RTT: ${Math.round(smoothRtt)}ms`, x + 8, y + 16);
-      ctx.fillText(`Loss: ${loss.toFixed(1)}% | Interp: ${Math.round(interpDelay)}ms`, x + 8, y + 30);
+      ctx.fillText(`Loss: ${loss.toFixed(1)}% | Interp: ${Math.round(interpDelay)}ms (${interpStats.interpolated}/${interpStats.interpolated + interpStats.smoothed}, buf ${interpStats.bufferDepth})`, x + 8, y + 30);
       // Server stats
       const bp = serverStats.budgetPct;
       ctx.fillStyle = bp > 80 ? "#f44" : bp > 50 ? "#ff0" : "#0f0";
@@ -912,6 +1085,103 @@
       ctx.fillText(`ID: ${myId !== null ? myId : '—'}`, x + 8, y + 106);
       ctx.fillStyle = "#4af";
       ctx.fillText(`[Debug Dashboard]`, x + 8, y + 120);
+    }
+
+    // Storm status: countdown to the next shrink, plus a warning while you're caught
+    // outside it. Sits just above the score so both read as one block.
+    function drawStormHud() {
+      if (!storm) return;
+      const secs = Math.ceil(storm.timer * TICK_MS / 1000);
+      const closed = storm.tr <= STORM_MIN_RADIUS + 1 && storm.r <= STORM_MIN_RADIUS + 1;
+      const caught = alive && myCells.length > 0 &&
+        inStorm(myCells[0].dispX !== undefined ? myCells[0].dispX : myCells[0].x,
+                myCells[0].dispY !== undefined ? myCells[0].dispY : myCells[0].y);
+      ctx.font = "bold 16px sans-serif";
+      ctx.textAlign = "center";
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = "#000";
+      const label = closed ? "🌀 Final zone" : `🌀 Shrinks in ${secs}s`;
+      ctx.strokeText(label, canvas.width / 2, canvas.height - 46);
+      ctx.fillStyle = "#c78bff";
+      ctx.fillText(label, canvas.width / 2, canvas.height - 46);
+      if (caught) {
+        // Pulse so it registers in peripheral vision while you're running
+        const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 140);
+        ctx.font = "bold 22px sans-serif";
+        ctx.strokeText("⚠️ IN THE STORM", canvas.width / 2, canvas.height - 72);
+        ctx.fillStyle = `rgba(255, 90, 90, ${pulse})`;
+        ctx.fillText("⚠️ IN THE STORM", canvas.width / 2, canvas.height - 72);
+      }
+    }
+
+    // Ability readout: class badge, cooldown sweep, and any active effect. Anchored
+    // bottom-left so it never fights the minimap or the storm warning.
+    function drawAbilityHud() {
+      if (!selfAbility || !alive) return;
+      const cls = CLASSES[selfAbility.classId] || CLASSES[0];
+      const size = 52;
+      // Right of the debug/stats panel (x=10, 190 wide), which draws after this and
+      // would otherwise bury the badge in the same corner.
+      let x = 210, y = canvas.height - size - 14;
+      if (isTouchDevice) {
+        // On touch the badge IS the button, so draw it on the hit region
+        updateTouchBtnPositions();
+        x = abilityBtnPos.x - size / 2;
+        y = abilityBtnPos.y - size / 2;
+      }
+      const ready = selfAbility.cd === 0;
+
+      ctx.fillStyle = "rgba(0,0,0,0.45)";
+      ctx.fillRect(x, y, size, size);
+      // Cooldown sweep fills from the bottom as it recovers
+      if (!ready) {
+        const frac = 1 - selfAbility.cd / ABILITY_COOLDOWN_TICKS;
+        ctx.fillStyle = "rgba(80, 160, 255, 0.35)";
+        ctx.fillRect(x, y + size * (1 - frac), size, size * frac);
+      }
+      ctx.strokeStyle = ready ? "#4CAF50" : "rgba(255,255,255,0.35)";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, size, size);
+
+      ctx.textAlign = "center";
+      ctx.font = "24px sans-serif";
+      ctx.globalAlpha = ready ? 1 : 0.5;
+      ctx.fillText(cls.emoji, x + size / 2, y + size / 2 + 8);
+      ctx.globalAlpha = 1;
+
+      ctx.font = "bold 11px monospace";
+      ctx.fillStyle = ready ? "#4CAF50" : "#ccc";
+      ctx.fillText(ready ? "Q" : Math.ceil(selfAbility.cd * TICK_MS / 1000) + "s",
+                   x + size / 2, y + size - 4);
+
+      // Active effects, stacked above the badge
+      const active = [];
+      if (selfAbility.invuln > 0) active.push(["🛡️ Bulwark", "#7fd8ff"]);
+      if (selfAbility.dash > 0) active.push(["💨 Dash", "#ffd75e"]);
+      if (selfAbility.slow > 0) active.push(["❄️ Slowed", "#8ecbff"]);
+      ctx.font = "bold 13px sans-serif";
+      ctx.textAlign = "left";
+      active.forEach((a, i) => {
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "#000";
+        ctx.strokeText(a[0], x, y - 8 - i * 17);
+        ctx.fillStyle = a[1];
+        ctx.fillText(a[0], x, y - 8 - i * 17);
+      });
+    }
+
+    // Frost Nova blast rings, in WORLD space — call inside the camera transform.
+    function drawNovaFx(now) {
+      for (let i = novaFx.length - 1; i >= 0; i--) {
+        const age = now - novaFx[i].time;
+        if (age > 600) { novaFx.splice(i, 1); continue; }
+        const t = age / 600;
+        ctx.beginPath();
+        ctx.arc(novaFx[i].x, novaFx[i].y, NOVA_RADIUS * t, 0, Math.PI * 2);
+        ctx.strokeStyle = `rgba(140, 210, 255, ${1 - t})`;
+        ctx.lineWidth = 5 / zoom;
+        ctx.stroke();
+      }
     }
 
     function drawScore() {
@@ -935,9 +1205,25 @@
       const camAlpha = 1 - Math.pow(0.5, dt / 40);
       const zoomAlpha = 1 - Math.pow(0.5, dt / 80);
 
-      // Frame-rate-independent prediction + error decay
+      updateStorm(dt);
+
+      // Fixed-timestep prediction + error decay.
+      // Steps must be whole server ticks: the server recomputes its distance
+      // damping every discrete step, so scaling one step by frame delta drifts
+      // near the target point. Display interpolates between the last two steps
+      // so motion stays smooth at any frame rate.
       if (alive && myCells.length > 0) {
-        moveCellsToTarget(myCells, targetDirX, targetDirY, dt / TICK_MS);
+        predictAccum += dt;
+        let steps = 0;
+        while (predictAccum >= TICK_MS && steps < MAX_PREDICT_STEPS) {
+          for (const c of myCells) { c.px = c.x; c.py = c.y; }
+          applyInputStep(myCells, targetDirX, targetDirY, 0);
+          predictAccum -= TICK_MS;
+          steps++;
+        }
+        if (steps === MAX_PREDICT_STEPS) predictAccum = 0; // drop backlog after a stall
+        const alpha = clamp(predictAccum / TICK_MS, 0, 1);
+
         // Decay reconciliation error (100ms halflife)
         const errDecay = Math.pow(0.5, dt / 100);
         let totalMass = 0, cx = 0, cy = 0;
@@ -947,9 +1233,12 @@
           // Snap error to zero when negligible
           if (Math.abs(c.errX) < 0.01) c.errX = 0;
           if (Math.abs(c.errY) < 0.01) c.errY = 0;
-          // Display = predicted + decaying error
-          const dx = c.x + c.errX, dy = c.y + c.errY;
-          cx += dx * c.mass; cy += dy * c.mass; totalMass += c.mass;
+          // Display = interpolated prediction + decaying error
+          const px = c.px !== undefined ? c.px : c.x;
+          const py = c.py !== undefined ? c.py : c.y;
+          c.dispX = px + (c.x - px) * alpha + c.errX;
+          c.dispY = py + (c.y - py) * alpha + c.errY;
+          cx += c.dispX * c.mass; cy += c.dispY * c.mass; totalMass += c.mass;
         }
         if (totalMass > 0) { targetCamX = cx / totalMass; targetCamY = cy / totalMass; }
       }
@@ -993,17 +1282,46 @@
         drawVirus(v.x, v.y);
       }
 
-      // Other players' cells — frame-rate-independent exponential smoothing
+      // Other players' cells — position comes from the interpolation buffer, so
+      // every remote entity is drawn at the SAME instant in server time
+      // (now - interpDelay) rather than each chasing the latest snapshot at its
+      // own rate. Exponential smoothing remains the fallback for cells that
+      // aren't in the interpolation window yet.
+      const interp = getInterpState(now);
+      let interpA = null, interpB = null, interpT = 0;
+      if (interp) {
+        interpT = interp.t;
+        interpA = new Map(); interpB = new Map();
+        for (const c of interp.a.cells) interpA.set(c.cellId, c);
+        for (const c of interp.b.cells) interpB.set(c.cellId, c);
+      }
+      let interpolated = 0, smoothed = 0;
       const otherCells = [];
       for (const [cellId, vis] of cellVisuals) {
-        if (vis.tx !== undefined) {
+        const ca = interpA && interpA.get(cellId);
+        const cb = interpB && interpB.get(cellId);
+        if (ca && cb) {
+          // t can exceed 1 — getInterpState extrapolates up to EXTRAP_MAX_MS
+          // when snapshots stop arriving, instead of stalling then jumping.
+          vis.x = ca.x + (cb.x - ca.x) * interpT;
+          vis.y = ca.y + (cb.y - ca.y) * interpT;
+          vis.radius = ca.radius + (cb.radius - ca.radius) * interpT;
+          interpolated++;
+        } else if (cb) {
+          vis.x = cb.x; vis.y = cb.y; vis.radius = cb.radius;
+          interpolated++;
+        } else if (vis.tx !== undefined) {
           vis.x += (vis.tx - vis.x) * cellAlpha;
           vis.y += (vis.ty - vis.y) * cellAlpha;
           vis.radius += (vis.tr - vis.radius) * cellAlpha;
+          smoothed++;
         }
         vis.cellId = cellId;
         otherCells.push(vis);
       }
+      interpStats.interpolated = interpolated;
+      interpStats.smoothed = smoothed;
+      interpStats.bufferDepth = interpBuffer.length;
       otherCells.sort((a, b) => a.radius - b.radius);
 
       // Draw other cells (circles first, then names)
@@ -1012,7 +1330,7 @@
         drawCell(c.x, c.y, c.radius, c.color, null, false, c.cellId, wobbleTime);
       }
       for (const c of otherCells) {
-        const name = nameCache.get(c.owner) || `${c.owner}`;
+        const name = (classEmoji(c.owner) + (nameCache.get(c.owner) || `${c.owner}`));
         const screenR = c.radius * zoom;
         if (screenR > 20 && name) {
           const fontSize = Math.max(12, c.radius * 0.4);
@@ -1031,12 +1349,14 @@
       if (alive && myCells.length > 0) {
         const sorted = [...myCells].sort((a, b) => a.radius - b.radius);
         for (const c of sorted) {
-          const dx = c.x + (c.errX || 0), dy = c.y + (c.errY || 0);
+          const dx = c.dispX !== undefined ? c.dispX : c.x + (c.errX || 0);
+          const dy = c.dispY !== undefined ? c.dispY : c.y + (c.errY || 0);
           drawCell(dx, dy, c.radius, c.color, null, false, c.cellId, wobbleTime);
         }
         // Names on own cells (separate pass)
         for (const c of sorted) {
-          const dx = c.x + (c.errX || 0), dy = c.y + (c.errY || 0);
+          const dx = c.dispX !== undefined ? c.dispX : c.x + (c.errX || 0);
+          const dy = c.dispY !== undefined ? c.dispY : c.y + (c.errY || 0);
           const screenR = c.radius * zoom;
           if (screenR > 20) {
             const fontSize = Math.max(12, c.radius * 0.4);
@@ -1052,12 +1372,19 @@
         }
       }
 
+      drawNovaFx(now);
+
+      // Storm overlay last, so it tints every entity it has swallowed
+      drawStorm();
+
       ctx.restore();
 
       // HUD (screen space)
       drawKillFeed();
       drawLeaderboard();
       drawMinimap();
+      drawStormHud();
+      drawAbilityHud();
       drawScore();
       drawHUD(dt);
       drawTouchButtons();
@@ -1167,6 +1494,8 @@
       } else {
         await writer.write(new TextEncoder().encode("!room:" + roomName + ":" + myName + "\n"));
       }
+      // Server defaults new players to Wizard — tell it what was actually picked.
+      await writer.write(new TextEncoder().encode("!class:" + selectedClass + "\n"));
 
       const decoder = new TextDecoder();
       let buffer = "";
@@ -1213,6 +1542,37 @@
             const name = line.slice(13);
             killFeed.push({text: `${name} left`, color: "#888", time: performance.now()});
             while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
+          } else if (line.startsWith("!pclasses:")) {
+            classCache.clear();
+            for (const e of line.slice(10).split(";")) {
+              if (!e) continue;
+              const [id, c] = e.split(":");
+              classCache.set(parseInt(id), parseInt(c));
+            }
+          } else if (line.startsWith("!nova:")) {
+            const p = line.slice(6).split(":");
+            novaFx.push({x: parseInt(p[1]), y: parseInt(p[2]), time: performance.now()});
+            while (novaFx.length > 12) novaFx.shift();
+          } else if (line === "!event:storm") {
+            killFeed.push({text: "🌀 The storm closes in!", color: "#c78bff", time: performance.now()});
+            while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
+          } else if (line === "!event:storm_reset") {
+            killFeed.push({text: "🌤️ The storm clears — the map reopens", color: "#8ecbff", time: performance.now()});
+            while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
+          } else if (line.startsWith("!event:storm_kill:")) {
+            const name = line.slice(18);
+            const isMe = name === myName;
+            killFeed.push({text: `${name} was lost to the storm`, color: isMe ? "#ffff44" : "#c78bff", time: performance.now()});
+            while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
+          } else if (line.startsWith("!storm:")) {
+            // !storm:cx:cy:r:tcx:tcy:tr:timer — current AND target, so we can ease
+            // locally at the server's rate between these 2Hz updates.
+            const p = line.slice(7).split(":").map(Number);
+            storm = {
+              cx: p[0], cy: p[1], r: p[2],
+              tcx: p[3], tcy: p[4], tr: p[5],
+              timer: p[6]
+            };
           } else if (line.startsWith("!leaders:")) {
             const data = line.slice(9);
             leaderboard = data.split(";").filter(s => s.length > 0).map(e => {
@@ -1287,6 +1647,41 @@
     }
 
     // --- Lobby ---
+    // No-op before the stream exists — startGame() sends the class right after join.
+    function sendClass() {
+      if (!streamWriter) return;
+      streamWriter.write(new TextEncoder().encode("!class:" + selectedClass + "\n")).catch(() => {});
+    }
+
+    // Class picker. Persisted so you don't re-pick every match; the server is told
+    // on join and again whenever it changes mid-session.
+    try {
+      const saved = parseInt(localStorage.getItem("agar_class"), 10);
+      if (saved >= 0 && saved < CLASSES.length) selectedClass = saved;
+    } catch (e) {}
+
+    function renderClassPicker() {
+      const picker = document.getElementById("classPicker");
+      picker.innerHTML = "";
+      for (const c of CLASSES) {
+        const b = document.createElement("button");
+        b.textContent = c.emoji;
+        b.title = `${c.name} — ${c.ability}`;
+        if (c.id === selectedClass) b.className = "sel";
+        b.addEventListener("click", () => {
+          selectedClass = c.id;
+          try { localStorage.setItem("agar_class", String(c.id)); } catch (e) {}
+          renderClassPicker();
+          sendClass();
+        });
+        picker.appendChild(b);
+      }
+      const c = CLASSES[selectedClass];
+      document.getElementById("classDesc").innerHTML =
+        `<b>${c.name}</b> · ${c.ability} (${c.cost} mass)<br>${c.desc}`;
+    }
+    renderClassPicker();
+
     document.getElementById("joinBtn").addEventListener("click", startGame);
     document.getElementById("nameInput").addEventListener("keydown", e => {
       if (e.key === "Enter") startGame();
@@ -1309,6 +1704,10 @@
       lastMass = 0;
       deathTime = 0;
       myCells = [];
+      predictAccum = 0;
+      selfAbility = null;
+      novaFx.length = 0;
+      classCache.clear();
       myId = null;
       selfState = null;
       inputBuffer.length = 0;
@@ -1349,6 +1748,10 @@
       lastMass = 0;
       deathTime = 0;
       myCells = [];
+      predictAccum = 0;
+      selfAbility = null;
+      novaFx.length = 0;
+      classCache.clear();
       selfState = null;
       inputBuffer.length = 0;
       inputSeq = 0;
@@ -1358,9 +1761,12 @@
       inputSendTimes.clear();
       killFeed.length = 0;
       recentInputs.length = 0;
-      // Tell server to respawn us on the same connection
+      // Tell server to respawn us on the same connection. Re-send the class too: if
+      // the dead player was already evicted from the world, the server rebuilds it with
+      // Player::new() and would otherwise silently drop us back to the default class.
       if (streamWriter) {
         streamWriter.write(new TextEncoder().encode("!respawn\n")).catch(() => {});
+        sendClass();
       }
     });
   </script>

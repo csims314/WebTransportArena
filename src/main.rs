@@ -121,11 +121,63 @@ const CURSOR_DISTANCE: f32 = 200.0;    // virtual cursor distance from center of
 const DECAY_THRESHOLD: f32 = 200.0;
 const DECAY_RATE: f32 = 0.0002;
 
+// --- Storm: shrinking safe zone, ported from forest-run ---
+// Damage there is flat HP; here the analogue is mass, so the drain is a fraction
+// of the cell's mass (with a floor) — a flat rate would delete a 10-mass cell
+// instantly and mean nothing to a 5000-mass one.
+const STORM_PERIOD_TICKS: u32 = 300;   // 15s at 20Hz between shrinks (forest-run's STORM_PERIOD)
+const STORM_SHRINK_STEP: f32 = 400.0;  // radius removed per period
+const STORM_MIN_RADIUS: f32 = 400.0;   // final safe zone
+const STORM_CENTER_PULL: f32 = 0.6;    // each shrink pulls the centre this far toward map centre
+const STORM_R_SPEED: f32 = 13.0;       // radius units/tick (forest-run's 260 px/s)
+const STORM_C_SPEED: f32 = 11.0;       // centre units/tick (forest-run's 220 px/s)
+const STORM_DRAIN_FRAC: f32 = 0.06;    // fraction of cell mass drained per second outside
+const STORM_DRAIN_MIN: f32 = 2.0;      // mass/sec floor so small cells still feel it
+const CELL_MIN_MASS: f32 = 1.0;        // cells drained below this are removed
+const SPAWN_STORM_MARGIN: f32 = 120.0; // keep spawns this far inside the safe zone edge
+
+// --- Classes & abilities (forest-run crossover) ---
+// Forest-run's kits are built on HP, damage and crit, none of which exist here.
+// The arena's only currency is mass, so an ability spends a slice of the caster's
+// mass instead of dealing damage — every cast makes you smaller, which is already
+// the game's core tradeoff. All abilities are server-authoritative and NOT locally
+// predicted (like split/eject), so they resolve on the next snapshot.
+const CLASS_WIZARD: u8 = 0; // Blink — teleport toward the cursor
+const CLASS_TANK: u8 = 1;   // Bulwark — briefly cannot be eaten
+const CLASS_GLASS: u8 = 2;  // Dash — large speed burst
+const CLASS_CRYO: u8 = 3;   // Frost Nova — slow every nearby rival
+const CLASS_RANGER: u8 = 4; // Recall — yank your own cells back together
+const CLASS_COUNT: u8 = 5;
+
+const ABILITY_COOLDOWN_TICKS: u16 = 160; // 8s
+const ABILITY_MIN_MASS: f32 = 25.0;      // below this a cast would be suicide, so it's blocked
+
+const BLINK_DISTANCE: f32 = 260.0;
+const BULWARK_TICKS: u8 = 60;   // 3s uneatable
+const DASH_TICKS: u8 = 40;      // 2s
+const DASH_SPEED_MUL: f32 = 2.1;
+const NOVA_RADIUS: f32 = 420.0;
+const NOVA_SLOW_TICKS: u8 = 50; // 2.5s
+const SLOW_SPEED_MUL: f32 = 0.45;
+const RECALL_PULL: f32 = 55.0;  // units each cell is yanked toward centre of mass
+
+// Cost is a fraction of total mass, priced against how much the ability swings a fight.
+fn ability_cost_frac(class_id: u8) -> f32 {
+    match class_id {
+        CLASS_GLASS => 0.16,  // biggest burst of speed, steepest price
+        CLASS_TANK => 0.13,   // outright immunity for 3s
+        CLASS_CRYO => 0.10,
+        CLASS_WIZARD => 0.09,
+        _ => 0.07,            // Recall is pure utility — cheapest
+    }
+}
+
 // Snapshot entity type tags
 const ENTITY_END: u8 = 0;
 const ENTITY_PLAYER_CELL: u8 = 1;  // 10 bytes: [u16 owner, u16 cell_id, i16 dx, i16 dy, u8 radius_q, u8 color]
 const ENTITY_EJECTED: u8 = 4;      // 6 bytes: [i16 dx, i16 dy, u8 radius_q, u8 color]
 const ENTITY_SELF_STATE: u8 = 7;   // 8 bytes: [u16 id, u32 last_input_seq, u16 cell_count]
+const ENTITY_SELF_ABILITY: u8 = 8; // 6 bytes: [u8 class_id, u16 ability_cd, u8 dash, u8 slow, u8 invuln]
 
 const SNAP_MTU_BUDGET: usize = 1150; // hard cap: leave room for QUIC/UDP overhead
 
@@ -143,8 +195,14 @@ const MAX_CHAT_MSG_LEN: usize = 200;
 const MAX_STREAM_BUFFER: usize = 65536; // 64 KB leftover buffer cap
 const STREAM_MSG_RATE_TICKS: u32 = 4;   // min ticks (200ms) between stream messages per client
 
-// Bots
-const MIN_PLAYERS: usize = 150;
+// Bots. Overridable via the MIN_PLAYERS env var — 150 is right for production, but
+// local testing (and anything that needs room to grow) wants a far smaller field.
+fn min_players() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("MIN_PLAYERS").ok().and_then(|s| s.parse().ok()).unwrap_or(150)
+    })
+}
 
 const BOT_NAMES: &[&str] = &[
     "Munch", "Blob", "NomNom", "Chomper", "Jelly",
@@ -274,6 +332,12 @@ struct Player {
     wander_dy: f32,
     ai_cooldown: u8,  // ticks until next AI re-evaluation (holds direction between evals)
     personality: u8,   // 0=Grazer, 1=Hunter, 2=Opportunist, 3=Coward, 255=human
+    // Class & ability state. Effect timers are tick counts, decremented once per tick.
+    class_id: u8,
+    ability_cd: u16,   // ticks until the ability is ready again
+    dash_ticks: u8,    // Glass Cannon: speed burst remaining
+    slow_ticks: u8,    // hit by a Cryomancer nova
+    invuln_ticks: u8,  // Tank: cannot be eaten
     // Death/spectate: player stays in world during spectate so snapshots keep flowing
     death_tick: u32,                    // 0 = alive, >0 = tick when died
     spectate_target: Option<u64>,       // killer's player ID for camera
@@ -288,6 +352,7 @@ impl Player {
             last_input_seq: 0, prev_actions: 0,
             name, color, eject_cooldown: 0,
             is_bot: false, wander_ticks: 0, wander_dx: 0.0, wander_dy: 0.0, ai_cooldown: 0, personality: 255,
+            class_id: CLASS_WIZARD, ability_cd: 0, dash_ticks: 0, slow_ticks: 0, invuln_ticks: 0,
             death_tick: 0, spectate_target: None, spectate_cam: (MAP_W / 2.0, MAP_H / 2.0, 0.5),
         }
     }
@@ -361,6 +426,11 @@ struct SnapPlayer {
     zoom: f32,
     view_r: f32,
     cells: Vec<SnapCell>,
+    class_id: u8,
+    ability_cd: u16,
+    dash_ticks: u8,
+    slow_ticks: u8,
+    invuln_ticks: u8,
 }
 
 struct SnapEjected {
@@ -371,11 +441,82 @@ struct SnapEjected {
 }
 
 
+// Shrinking safe zone. Current (cx, cy, r) chases the target (tcx, tcy, tr) at a
+// capped rate, so the edge slides instead of teleporting on each shrink. Both are
+// sent to clients, which reproduce the same easing locally between updates.
+struct Storm {
+    cx: f32,
+    cy: f32,
+    r: f32,
+    tcx: f32,
+    tcy: f32,
+    tr: f32,
+    timer: u32,
+    // Where this cycle's final zone will land. Forest-run always converges on the map
+    // centre because its P2P peers had to agree without a server; we're authoritative
+    // and broadcast the centre, so each cycle can pick a fresh spot instead.
+    focus_x: f32,
+    focus_y: f32,
+}
+
+impl Storm {
+    fn new() -> Self {
+        let (cx, cy) = (MAP_W / 2.0, MAP_H / 2.0);
+        // Start large enough to cover the whole map — no storm anywhere at t=0.
+        let r = (cx * cx + cy * cy).sqrt();
+        // Keep the focus off the very edge so the final zone is never half off-map.
+        let margin = STORM_MIN_RADIUS * 1.5;
+        let focus_x = margin + rand_f32() * (MAP_W - margin * 2.0);
+        let focus_y = margin + rand_f32() * (MAP_H - margin * 2.0);
+        Self { cx, cy, r, tcx: cx, tcy: cy, tr: r, timer: STORM_PERIOD_TICKS, focus_x, focus_y }
+    }
+
+    fn contains(&self, x: f32, y: f32) -> bool {
+        let dx = x - self.cx;
+        let dy = y - self.cy;
+        dx * dx + dy * dy <= self.r * self.r
+    }
+
+    // Advance the shrink timer, then ease current toward target.
+    // Returns (announced_a_shrink, reopened).
+    fn step(&mut self) -> (bool, bool) {
+        let mut shrank = false;
+        let mut reopened = false;
+        self.timer = self.timer.saturating_sub(1);
+        if self.timer == 0 {
+            self.timer = STORM_PERIOD_TICKS;
+            if self.tr > STORM_MIN_RADIUS + 1.0 {
+                self.tr = (self.tr - STORM_SHRINK_STEP).max(STORM_MIN_RADIUS);
+                // Converge on this cycle's focus point. Clients never compute this —
+                // they're told the centre — so there's nothing to keep in sync.
+                self.tcx += (self.focus_x - self.tcx) * STORM_CENTER_PULL;
+                self.tcy += (self.focus_y - self.tcy) * STORM_CENTER_PULL;
+                shrank = true;
+            } else {
+                // Fully closed. Forest-run ends the match here, but this arena is a
+                // persistent room with no match lifecycle — so the zone reopens after
+                // one period at minimum instead of leaving the map permanently
+                // uninhabitable outside a 400-unit circle.
+                *self = Storm::new();
+                reopened = true;
+            }
+        }
+        let dr = self.tr - self.r;
+        self.r += dr.signum() * dr.abs().min(STORM_R_SPEED);
+        let dx = self.tcx - self.cx;
+        self.cx += dx.signum() * dx.abs().min(STORM_C_SPEED);
+        let dy = self.tcy - self.cy;
+        self.cy += dy.signum() * dy.abs().min(STORM_C_SPEED);
+        (shrank, reopened)
+    }
+}
+
 struct World {
     players: HashMap<u64, Player>,
     pellets: Vec<Pellet>,
     ejected: Vec<EjectedMass>,
     viruses: Vec<Virus>,
+    storm: Storm,
 }
 
 impl World {
@@ -385,6 +526,7 @@ impl World {
             pellets: Vec::new(),
             ejected: Vec::new(),
             viruses: Vec::new(),
+            storm: Storm::new(),
         };
         // Spawn initial pellets
         for _ in 0..PELLET_COUNT {
@@ -419,16 +561,34 @@ fn rand_f32() -> f32 {
     })
 }
 
-// Find a spawn position at least `min_dist` away from all existing player cells.
+// Find a spawn position at least `min_dist` away from all existing player cells, and
+// always INSIDE the storm's safe zone. Sampling the whole map would be an instant death
+// sentence once the zone has shrunk, since most of the map is lethal by then.
 // Tries up to 20 random positions, falls back to best-of-tries if none is clear.
-fn safe_spawn_pos(players: &HashMap<u64, Player>, min_dist: f32) -> (f32, f32) {
+fn safe_spawn_pos(players: &HashMap<u64, Player>, storm: &Storm, min_dist: f32) -> (f32, f32) {
     let margin = 50.0;
     let min_dist_sq = min_dist * min_dist;
-    let mut best_pos = (margin + rand_f32() * (MAP_W - 2.0 * margin), margin + rand_f32() * (MAP_H - 2.0 * margin));
+    let usable_r = (storm.r - SPAWN_STORM_MARGIN).max(0.0);
+    // Uniform over the safe disc (sqrt keeps it from clustering at the centre),
+    // clamped into the map.
+    let sample = || {
+        if usable_r <= 1.0 {
+            return (
+                storm.cx.clamp(margin, MAP_W - margin),
+                storm.cy.clamp(margin, MAP_H - margin),
+            );
+        }
+        let a = rand_f32() * std::f32::consts::TAU;
+        let rr = usable_r * rand_f32().sqrt();
+        (
+            (storm.cx + a.cos() * rr).clamp(margin, MAP_W - margin),
+            (storm.cy + a.sin() * rr).clamp(margin, MAP_H - margin),
+        )
+    };
+    let mut best_pos = sample();
     let mut best_min_d = 0.0f32;
     for _ in 0..20 {
-        let x = margin + rand_f32() * (MAP_W - 2.0 * margin);
-        let y = margin + rand_f32() * (MAP_H - 2.0 * margin);
+        let (x, y) = sample();
         let mut closest = f32::MAX;
         for p in players.values() {
             for c in &p.cells {
@@ -659,6 +819,7 @@ fn tick_room(room: &Room) {
     let player_ids: Vec<u64> = world.players.keys().copied().collect();
     let mut new_ejected: Vec<EjectedMass> = Vec::new();
     let mut new_cells: Vec<(u64, Cell)> = Vec::new(); // (player_id, new_cell) for splits
+    let mut nova_casts: Vec<(u64, f32, f32)> = Vec::new(); // (caster_id, x, y) for Frost Nova
 
     for &pid in &player_ids {
         let player = match world.players.get_mut(&pid) {
@@ -671,6 +832,18 @@ fn tick_room(room: &Room) {
 
         // Decrement eject cooldown
         player.eject_cooldown = player.eject_cooldown.saturating_sub(1);
+
+        // Ability cooldown + active effect timers
+        player.ability_cd = player.ability_cd.saturating_sub(1);
+        player.dash_ticks = player.dash_ticks.saturating_sub(1);
+        player.slow_ticks = player.slow_ticks.saturating_sub(1);
+        player.invuln_ticks = player.invuln_ticks.saturating_sub(1);
+
+        // Dash and Frost Nova both scale movement. Multiplicative, so a dashing
+        // player who gets frozen ends up somewhere sensible in between.
+        let mut speed_mul = 1.0;
+        if player.dash_ticks > 0 { speed_mul *= DASH_SPEED_MUL; }
+        if player.slow_ticks > 0 { speed_mul *= SLOW_SPEED_MUL; }
 
         let tx = player.target_x;
         let ty = player.target_y;
@@ -696,7 +869,7 @@ fn tick_room(room: &Room) {
                 let dy = target_py - cell.y;
                 let dist = (dx * dx + dy * dy).sqrt();
                 if dist > 1.0 {
-                    let max_speed = speed_for_mass(cell.mass);
+                    let max_speed = speed_for_mass(cell.mass) * speed_mul;
                     let speed = max_speed * (dist / CURSOR_DISTANCE).min(1.0);
                     cell.x += (dx / dist) * speed;
                     cell.y += (dy / dist) * speed;
@@ -763,10 +936,93 @@ fn tick_room(room: &Room) {
             }
         }
 
-        // Clear edge-triggered split flag so it only fires once per tick.
-        // For human players this is redundant (datagram reader overwrites prev_actions),
-        // but for bots whose AI only runs every 5 ticks, this prevents cascading splits.
-        player.prev_actions &= !1u8;
+        // Ability (edge-triggered: bit 2). Every class pays a slice of total mass;
+        // Frost Nova is the only one that touches other players, so it's queued and
+        // applied after this loop rather than fighting the borrow here.
+        if actions & 4 != 0 && player.ability_cd == 0 && !player.cells.is_empty() {
+            let total = player.total_mass();
+            if total >= ABILITY_MIN_MASS {
+                let class_id = player.class_id;
+                let (px, py) = player.center_of_mass();
+                let len = (tx * tx + ty * ty).sqrt();
+                let (adx, ady) = if len > 0.01 { (tx / len, ty / len) } else { (0.0, 0.0) };
+                let mut cast = true;
+
+                match class_id {
+                    CLASS_WIZARD => {
+                        // Blink: shift every cell by the same offset so the blob keeps
+                        // its shape instead of collapsing to a point.
+                        if adx == 0.0 && ady == 0.0 {
+                            cast = false;
+                        } else {
+                            for cell in &mut player.cells {
+                                let r = cell.radius();
+                                cell.x = (cell.x + adx * BLINK_DISTANCE).clamp(r, MAP_W - r);
+                                cell.y = (cell.y + ady * BLINK_DISTANCE).clamp(r, MAP_H - r);
+                            }
+                        }
+                    }
+                    CLASS_TANK => player.invuln_ticks = BULWARK_TICKS,
+                    CLASS_GLASS => player.dash_ticks = DASH_TICKS,
+                    CLASS_CRYO => nova_casts.push((pid, px, py)),
+                    CLASS_RANGER => {
+                        // Recall: pull scattered cells back toward centre of mass. Only
+                        // worth casting when actually split up.
+                        if player.cells.len() < 2 {
+                            cast = false;
+                        } else {
+                            for cell in &mut player.cells {
+                                let dx = px - cell.x;
+                                let dy = py - cell.y;
+                                let d = (dx * dx + dy * dy).sqrt();
+                                if d > 1.0 {
+                                    let step = RECALL_PULL.min(d);
+                                    let r = cell.radius();
+                                    cell.x = (cell.x + dx / d * step).clamp(r, MAP_W - r);
+                                    cell.y = (cell.y + dy / d * step).clamp(r, MAP_H - r);
+                                }
+                            }
+                        }
+                    }
+                    _ => cast = false,
+                }
+
+                if cast {
+                    // Charge the cost proportionally so a split player doesn't lose one
+                    // whole cell, and never below the floor that keeps a cell alive.
+                    let frac = ability_cost_frac(class_id);
+                    for cell in &mut player.cells {
+                        cell.mass = (cell.mass * (1.0 - frac)).max(CELL_MIN_MASS + 0.5);
+                    }
+                    player.ability_cd = ABILITY_COOLDOWN_TICKS;
+                }
+            }
+        }
+
+        // Clear the edge-triggered flags (split = bit 0, ability = bit 2) so each
+        // fires once per tick. The datagram reader deliberately preserves unconsumed
+        // ones, so this is the only place they get cleared; it also stops bots (whose
+        // AI runs every 5 ticks) from cascading splits.
+        player.prev_actions &= !5u8;
+    }
+
+    // Frost Nova: slow every rival with a cell inside the blast. Applied here because
+    // it reaches across players, which the per-player loop above can't borrow.
+    for &(caster_id, nx, ny) in &nova_casts {
+        for (&pid, player) in world.players.iter_mut() {
+            if pid == caster_id || player.death_tick > 0 { continue; }
+            let caught = player.cells.iter().any(|c| {
+                let dx = c.x - nx;
+                let dy = c.y - ny;
+                dx * dx + dy * dy <= NOVA_RADIUS * NOVA_RADIUS
+            });
+            if caught { player.slow_ticks = NOVA_SLOW_TICKS; }
+        }
+    }
+    if !nova_casts.is_empty() {
+        for &(caster_id, nx, ny) in &nova_casts {
+            let _ = room.event_tx.send((u64::MAX, format!("!nova:{caster_id}:{}:{}", nx as i32, ny as i32)));
+        }
     }
 
     // Add new cells from splits
@@ -864,6 +1120,8 @@ fn tick_room(room: &Room) {
                 if other_pid == pid { return; }
                 if let Some(other_player) = world.players.get(&other_pid) {
                     if other_ci >= other_player.cells.len() { return; }
+                    // Tank's Bulwark: uneatable while it lasts
+                    if other_player.invuln_ticks > 0 { return; }
                     let other_cell = &other_player.cells[other_ci];
                     let or = other_cell.radius();
                     if r <= or * EAT_RATIO { return; }
@@ -935,7 +1193,54 @@ fn tick_room(room: &Room) {
             }
         }
     }
-    // Mark newly dead players (cells eaten) — they stay in world.players during spectate
+    // --- Storm: shrink the safe zone, then drain anything caught outside it ---
+    // Runs after eating so cells are at their final positions for this tick, and
+    // before the death sweep below so a player drained to nothing dies this tick
+    // (with no killer, which the sweep already handles).
+    let (storm_event, storm_deaths) = {
+        let World { players, storm, .. } = &mut *world;
+        let (shrank, reopened) = storm.step();
+        let drain_frac = STORM_DRAIN_FRAC * TICK_MS as f32 / 1000.0;
+        let drain_min = STORM_DRAIN_MIN * TICK_MS as f32 / 1000.0;
+        let mut deaths: Vec<u64> = Vec::new();
+        for (&pid, player) in players.iter_mut() {
+            if player.death_tick > 0 || player.cells.is_empty() { continue; }
+            let mut caught = false;
+            for cell in &mut player.cells {
+                if !storm.contains(cell.x, cell.y) {
+                    cell.mass -= (cell.mass * drain_frac).max(drain_min);
+                    caught = true;
+                }
+            }
+            if caught {
+                player.cells.retain(|c| c.mass > CELL_MIN_MASS);
+                if player.cells.is_empty() { deaths.push(pid); }
+            }
+        }
+        // Storm state is small and changes smoothly — 2Hz is plenty, the client eases between.
+        if tick % 10 == 7 {
+            let _ = room.event_tx.send((u64::MAX, format!(
+                "!storm:{}:{}:{}:{}:{}:{}:{}",
+                storm.cx as i32, storm.cy as i32, storm.r as i32,
+                storm.tcx as i32, storm.tcy as i32, storm.tr as i32,
+                storm.timer
+            )));
+        }
+        (if reopened { 2u8 } else if shrank { 1u8 } else { 0u8 }, deaths)
+    };
+    match storm_event {
+        1 => { let _ = room.event_tx.send((u64::MAX, "!event:storm".to_string())); }
+        2 => { let _ = room.event_tx.send((u64::MAX, "!event:storm_reset".to_string())); }
+        _ => {}
+    }
+    for pid in &storm_deaths {
+        if let Some(p) = world.players.get(pid) {
+            let _ = room.event_tx.send((u64::MAX, format!("!event:storm_kill:{}", p.name)));
+        }
+    }
+
+    // Mark newly dead players (cells eaten or drained by the storm) — they stay in
+    // world.players during spectate
     let newly_dead: Vec<u64> = world.players.iter()
         .filter(|(_, p)| p.cells.is_empty() && p.death_tick == 0)
         .map(|(&id, _)| id)
@@ -991,7 +1296,7 @@ fn tick_room(room: &Room) {
 
     // 5. Pellet consumption (spatial-indexed for O(cells * nearby) instead of O(cells * all_pellets))
     {
-    let World { players, pellets, ejected, viruses } = &mut *world;
+    let World { players, pellets, ejected, viruses, storm } = &mut *world;
     let mut pellet_grid = PelletGrid::new();
     for (pi, pellet) in pellets.iter().enumerate() {
         pellet_grid.insert(pellet.x, pellet.y, pi);
@@ -1201,11 +1506,11 @@ fn tick_room(room: &Room) {
     let total = alive_players;
 
     // Spawn bots if needed
-    while total + (players.len() - total) < MIN_PLAYERS && players.len() < MIN_PLAYERS {
+    while total + (players.len() - total) < min_players() && players.len() < min_players() {
         let bot_id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let name_idx = bot_id as usize % BOT_NAMES.len();
         let color = (bot_id % 12) as u8;
-        let (sx, sy) = safe_spawn_pos(players, 150.0);
+        let (sx, sy) = safe_spawn_pos(players, storm, 150.0);
         let mut bot = Player::new(BOT_NAMES[name_idx].to_string(), color, sx, sy);
         bot.is_bot = true;
         let roll = rand_f32();
@@ -1218,12 +1523,13 @@ fn tick_room(room: &Room) {
         bot.wander_ticks = p.wander_min + (rand_f32() * (p.wander_max - p.wander_min) as f32) as u32;
         // Randomize bot starting mass (even distribution 10..500)
         bot.cells[0].mass = START_MASS + rand_f32() * 490.0;
+        bot.class_id = (rand_f32() * CLASS_COUNT as f32) as u8 % CLASS_COUNT;
         let _ = room.event_tx.send((u64::MAX, format!("!name:{bot_id}:{}", BOT_NAMES[name_idx])));
         players.insert(bot_id, bot);
     }
 
     // Remove excess bots when humans join (keep at least MIN_PLAYERS total)
-    if total > MIN_PLAYERS && bot_count > 0 {
+    if total > min_players() && bot_count > 0 {
         // Find smallest bot to remove
         let remove_id = players.iter()
             .filter(|(_, p)| p.is_bot && p.death_tick == 0)
@@ -1389,6 +1695,32 @@ fn tick_room(room: &Room) {
         }
     }
 
+    // 13b. Storm overrides bot AI — survival beats food. A bot caught outside the
+    // safe zone abandons whatever it was chasing and heads for the centre, and will
+    // burn its ability to get back in. Otherwise it casts opportunistically: the AI
+    // isn't smart enough to time abilities well, so this is deliberately simple
+    // rather than pretending otherwise.
+    for bot in players.values_mut() {
+        if !bot.is_bot || bot.death_tick > 0 || bot.cells.is_empty() { continue; }
+        let (bx, by) = bot.center_of_mass();
+        let outside = !storm.contains(bx, by);
+        if outside {
+            let dx = storm.cx - bx;
+            let dy = storm.cy - by;
+            let len = (dx * dx + dy * dy).sqrt().max(0.01);
+            bot.target_x = dx / len;
+            bot.target_y = dy / len;
+        }
+        if bot.ability_cd == 0 && bot.total_mass() >= ABILITY_MIN_MASS {
+            // Escaping the storm is worth a cast every time; otherwise ~1% per tick.
+            let escaping = outside
+                && (bot.class_id == CLASS_WIZARD || bot.class_id == CLASS_GLASS);
+            if escaping || rand_f32() < 0.01 {
+                bot.prev_actions |= 4;
+            }
+        }
+    }
+
     // 14. Build leaderboard + broadcast via reliable stream (every 5 ticks)
     if tick % 5 == 3 {
         let mut l: Vec<(u64, f32)> = players.iter()
@@ -1422,6 +1754,18 @@ fn tick_room(room: &Room) {
         )));
     }
 
+    // Broadcast every player's class (every 40 ticks = 2s). Class changes rarely, so
+    // the reliable stream is far cheaper than a byte on every cell in every snapshot —
+    // and this self-heals for clients that joined mid-match.
+    if tick % 40 == 11 {
+        let mut msg = String::from("!pclasses:");
+        for (&pid, p) in players.iter() {
+            if p.death_tick > 0 { continue; }
+            msg.push_str(&format!("{}:{};", pid as u16, p.class_id));
+        }
+        let _ = room.event_tx.send((u64::MAX, msg));
+    }
+
     // Broadcast viruses via reliable stream (every 20 ticks = 1s)
     if tick % 20 == 5 {
         let mut msg = String::from("!viruses:");
@@ -1444,6 +1788,8 @@ fn tick_room(room: &Room) {
             cells: p.cells.iter().map(|c| SnapCell {
                 id: c.id, x: c.x, y: c.y, radius: c.radius(),
             }).collect(),
+            class_id: p.class_id, ability_cd: p.ability_cd,
+            dash_ticks: p.dash_ticks, slow_ticks: p.slow_ticks, invuln_ticks: p.invuln_ticks,
         })
     }).collect();
     let snap_ejected: Vec<SnapEjected> = if include_ejected {
@@ -1540,6 +1886,21 @@ fn tick_room(room: &Room) {
         };
         snap_buf.extend_from_slice(&input_seq.to_le_bytes());
         snap_buf.extend_from_slice(&cell_count.to_le_bytes());
+
+        // Self-ability: type 8, 6 bytes. Small and always included — the cooldown
+        // readout and effect indicators would look broken if they were culled.
+        snap_buf.push(ENTITY_SELF_ABILITY);
+        snap_buf.extend_from_slice(&1u16.to_le_bytes());
+        snap_buf.push(6);
+        if let Some(sp) = snap_players.get(&client_id) {
+            snap_buf.push(sp.class_id);
+            snap_buf.extend_from_slice(&sp.ability_cd.to_le_bytes());
+            snap_buf.push(sp.dash_ticks);
+            snap_buf.push(sp.slow_ticks);
+            snap_buf.push(sp.invuln_ticks);
+        } else {
+            snap_buf.extend_from_slice(&[0u8; 6]);
+        }
 
         // Player cells: quantized, 10 bytes each, priority-culled
         // Reserve space for section header (4 bytes) + END (1 byte)
@@ -1810,7 +2171,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let http_port: u16 = std::env::var("HTTP_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(8080);
 
     let host = std::env::var("WT_HOST").unwrap_or_else(|_| "localhost".to_string());
-    let identity = Identity::self_signed([&host, "localhost", "127.0.0.1", "::1"])?;
+    // Optional stable cert for local dev. The cert is normally regenerated on every
+    // start, which invalidates the browser's security exception and forces you to
+    // click through the warning after every rebuild. With WT_CERT_DIR set, it's
+    // persisted and reused instead. Unset (production) keeps the original behaviour.
+    let cert_dir = std::env::var("WT_CERT_DIR").ok().map(std::path::PathBuf::from);
+    let mut persist_cert = false;
+    let identity = match &cert_dir {
+        Some(dir) => {
+            let cert_path = dir.join("dev-cert.pem");
+            let key_path = dir.join("dev-key.pem");
+            match Identity::load_pemfiles(&cert_path, &key_path).await {
+                Ok(id) => {
+                    println!("Reusing dev cert from {}", dir.display());
+                    id
+                }
+                Err(_) => {
+                    persist_cert = true;
+                    Identity::self_signed([&host, "localhost", "127.0.0.1", "::1"])?
+                }
+            }
+        }
+        None => Identity::self_signed([&host, "localhost", "127.0.0.1", "::1"])?,
+    };
     let der_bytes = identity.certificate_chain().as_slice()[0].der();
     let cert_hash = hex::encode(Sha256::digest(der_bytes));
     println!("Cert DER length: {} bytes", der_bytes.len());
@@ -1886,6 +2269,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         pem.push_str("-----END PRIVATE KEY-----\n");
         pem
     };
+
+    // First run with WT_CERT_DIR: save the freshly generated cert so the next start
+    // reuses it (and the browser exception keeps working).
+    if persist_cert {
+        if let Some(dir) = &cert_dir {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(dir.join("dev-cert.pem"), &cert_pem)?;
+            std::fs::write(dir.join("dev-key.pem"), &key_pem)?;
+            println!("Saved dev cert to {} (reused on next start)", dir.display());
+        }
+    }
 
     let cert_file = std::env::temp_dir().join("wt-cert.pem");
     let key_file = std::env::temp_dir().join("wt-key.pem");
@@ -1998,7 +2392,7 @@ async fn handle_client(
                     }
                 } else {
                     let color = (old_id % 12) as u8;
-                    let (sx, sy) = safe_spawn_pos(&world.players, 200.0);
+                    let (sx, sy) = safe_spawn_pos(&world.players, &world.storm, 200.0);
                     world.players.insert(old_id, Player::new(name.clone(), color, sx, sy));
                 }
             }
@@ -2045,7 +2439,7 @@ async fn handle_client(
         let my_generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         {
             let mut world = room.world.lock().unwrap();
-            let (sx, sy) = safe_spawn_pos(&world.players, 200.0);
+            let (sx, sy) = safe_spawn_pos(&world.players, &world.storm, 200.0);
             world.players.insert(id, Player::new(player_name.clone(), color, sx, sy));
         }
         {
@@ -2138,19 +2532,40 @@ async fn handle_client(
                         }
                     }
 
-                    // Parse latest input (use last one in redundancy buffer)
+                    // Apply every input in the redundancy buffer we haven't seen yet.
+                    // Direction and the level-triggered eject bit are state, so the
+                    // newest entry wins. The edge-triggered bits (split = 0, ability = 2)
+                    // must be OR-ed across all unapplied entries, otherwise a single lost
+                    // datagram silently drops the action even though the client
+                    // retransmitted it in the next packet.
                     if count > 0 && dgram.len() >= 9 + count * 3 {
-                        let last_idx = 9 + (count - 1) * 3;
-                        let dir_x = dgram[last_idx] as i8;
-                        let dir_y = dgram[last_idx + 1] as i8;
-                        let actions = dgram[last_idx + 2];
-
                         let mut world = room_r.world.lock().unwrap();
                         if let Some(player) = world.players.get_mut(&id) {
-                            player.target_x = dir_x as f32 / 127.0;
-                            player.target_y = dir_y as f32 / 127.0;
-                            player.prev_actions = actions;
-                            player.last_input_seq = latest_seq;
+                            // Entry i carries seq = latest_seq - (count-1) + i
+                            let first_seq = latest_seq.saturating_sub(count as u32 - 1);
+                            let mut edge_bits = 0u8; // split (bit 0) | ability (bit 2)
+                            let mut newest: Option<(i8, i8, u8)> = None;
+                            for i in 0..count {
+                                if first_seq + i as u32 <= player.last_input_seq { continue; }
+                                let off = 9 + i * 3;
+                                let actions = dgram[off + 2];
+                                edge_bits |= actions & 5;
+                                newest = Some((dgram[off] as i8, dgram[off + 1] as i8, actions));
+                            }
+                            if let Some((dir_x, dir_y, actions)) = newest {
+                                player.target_x = dir_x as f32 / 127.0;
+                                player.target_y = dir_y as f32 / 127.0;
+                                // Preserve edge-triggered bits that arrived but haven't
+                                // been consumed by a tick yet — two datagrams can land
+                                // between ticks.
+                                player.prev_actions =
+                                    (player.prev_actions & 5) | edge_bits | (actions & 2);
+                                // Guard against reordered datagrams regressing the seq the
+                                // client reconciles against.
+                                if latest_seq > player.last_input_seq {
+                                    player.last_input_seq = latest_seq;
+                                }
+                            }
                         }
                     }
                 }
@@ -2178,15 +2593,11 @@ async fn handle_client(
     let chat_name = player_name.clone();
     let mut last_chat_tick: u32 = 0;
     loop {
-        match recv.read(&mut buf).await? {
-            Some(n) => {
-                BYTES_RECV.fetch_add(n as u64, Ordering::Relaxed);
-                leftover.push_str(&String::from_utf8_lossy(&buf[..n]));
-                // Cap leftover buffer to prevent memory exhaustion
-                if leftover.len() > MAX_STREAM_BUFFER {
-                    leftover.clear();
-                    continue;
-                }
+        // Drain complete lines BEFORE blocking on more bytes. The handshake read can
+        // pull `!room:` and whatever followed it (e.g. `!class:`) in one chunk; reading
+        // first would leave that second message stuck in `leftover` until the client
+        // happened to send something else.
+        {
                 while let Some(pos) = leftover.find('\n') {
                     let msg = leftover[..pos].to_string();
                     leftover = leftover[pos + 1..].to_string();
@@ -2194,7 +2605,7 @@ async fn handle_client(
                     // Handle respawn request
                     if msg == "!respawn" {
                         let mut world = room.world.lock().unwrap();
-                        let (sx, sy) = safe_spawn_pos(&world.players, 200.0);
+                        let (sx, sy) = safe_spawn_pos(&world.players, &world.storm, 200.0);
                         if let Some(player) = world.players.get_mut(&id) {
                             if player.death_tick > 0 {
                                 player.cells = vec![Cell::new(sx, sy, START_MASS)];
@@ -2210,6 +2621,25 @@ async fn handle_client(
                         }
                         continue;
                     }
+                    // Class selection — sent on join and whenever the picker changes.
+                    // Takes effect immediately; the ability cooldown is reset so you
+                    // can't bank a charge by switching class.
+                    if let Some(rest) = msg.strip_prefix("!class:") {
+                        if let Ok(c) = rest.trim().parse::<u8>() {
+                            if c < CLASS_COUNT {
+                                let mut world = room.world.lock().unwrap();
+                                if let Some(player) = world.players.get_mut(&id) {
+                                    if player.class_id != c {
+                                        player.class_id = c;
+                                        player.ability_cd = ABILITY_COOLDOWN_TICKS;
+                                        player.dash_ticks = 0;
+                                        player.invuln_ticks = 0;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if msg.starts_with('!') { continue; }
                     // Rate limit chat messages
                     let current_tick = room.tick_count.load(Ordering::Relaxed);
@@ -2218,6 +2648,15 @@ async fn handle_client(
                     // Cap message length
                     let msg: String = msg.chars().take(MAX_CHAT_MSG_LEN).collect();
                     let _ = chat_tx.send((id, format!("{chat_name}: {msg}")));
+                }
+        }
+        match recv.read(&mut buf).await? {
+            Some(n) => {
+                BYTES_RECV.fetch_add(n as u64, Ordering::Relaxed);
+                leftover.push_str(&String::from_utf8_lossy(&buf[..n]));
+                // Cap leftover buffer to prevent memory exhaustion
+                if leftover.len() > MAX_STREAM_BUFFER {
+                    leftover.clear();
                 }
             }
             None => break,
