@@ -24,6 +24,8 @@ Open https://localhost:8080 and accept the self-signed cert warning.
 | `WT_PORT`  | `4433`      | WebTransport (QUIC/UDP) port                          |
 | `HTTP_PORT`| `8080`      | HTTPS server port                                     |
 | `WT_HOST`  | `localhost` | Hostname added to self-signed cert SAN entries (cert always also includes `localhost`, `127.0.0.1`, `::1`) |
+| `MIN_PLAYERS` | `150`    | Bots kept alive per room. Set low (e.g. `6`) for local testing — 150 bots make it nearly impossible to grow. |
+| `WT_CERT_DIR` | *(unset)* | If set, the self-signed cert is persisted to this directory and **reused across restarts**. Without it the cert is regenerated on every start, which invalidates the browser's security exception and forces you to click through the warning after every rebuild. Local dev: `WT_CERT_DIR=.dev-cert` (gitignored). |
 
 ## Project Structure
 
@@ -203,24 +205,44 @@ Shared state:
 - Server → Client: binary state snapshots (per-client, visibility-filtered)
 
 **Bidirectional stream (reliable):**
-- `!room:NAME\n` (client sends to join room)
-- `!id:N\n` (server assigns player ID)
+
+Client → server:
+- `!room:NAME:PLAYERNAME` — join
+- `!reconnect:TOKEN` — resume a session
+- `!class:N` — pick class (sent on join and on every change; server resets the ability cooldown on change so you can't bank a charge)
+- `!respawn` — respawn after death
 - Chat messages (plain text lines)
-- `* kill events` (system messages, sender_id = `u64::MAX`)
+
+Server → client (sender_id = `u64::MAX` for system messages):
+- `!id:N`, `!name:ID:NAME`, `!dead:ID`, `!leaders:`, `!stats:`, `!viruses:`, `!pellet:*`
+- `!pclasses:id:c;id:c;…` — every player's class, every 40 ticks (2s). Class changes rarely, so this is far cheaper than a byte on every cell in every snapshot, and it self-heals for clients that join mid-match.
+- `!storm:cx:cy:r:tcx:tcy:tr:timer` — every 10 ticks (0.5s). Sends **both** current and target so the client reproduces the server's easing locally instead of stepping at 2Hz.
+- `!nova:casterId:x:y` — a Frost Nova went off (client draws the expanding ring)
+- `!event:eat:EATER:VICTIM`, `!event:leave:NAME`
+- `!event:storm` — the zone is shrinking
+- `!event:storm_reset` — the zone fully closed and has reopened
+- `!event:storm_kill:NAME` — a player was drained to nothing by the storm
 
 **Self-signed ECDSA certs** generated at startup; SHA-256 hash injected into HTML via `__CERT_HASH__` placeholder.
 
-### Input Bitmask
+### Input Actions Bitmask
 
-| Bit | Key       |
-|-----|-----------|
-| 1   | W / Up    |
-| 2   | A / Left  |
-| 4   | S / Down  |
-| 8   | D / Right |
-| 16  | Space (shoot) |
+Movement is **not** a bitmask — direction is sent as two signed bytes (`dirX`, `dirY`,
+each `-127..127`, normalized on the server by `/127.0`). The third byte per input entry
+is the action bitmask:
 
-Shoot is **edge-triggered** — fires once on press, not continuously while held.
+| Bit | Action  | Trigger |
+|-----|---------|---------|
+| 1   | Split   | **Edge** — fires once on press |
+| 2   | Eject   | Level — held, server rate-limits via `eject_cooldown` |
+| 4   | Ability | **Edge** — fires once on press (`Q`) |
+
+**Edge-triggered bits must survive packet loss.** Inputs are sent with redundancy (up to
+`MAX_INPUT_REDUNDANCY` past entries per datagram). The server OR-s bits 1 and 4 across
+every *unapplied* entry (`edge_bits |= actions & 5`) and preserves unconsumed ones in
+`prev_actions` until a tick consumes them. `tick_room()` clears both with
+`prev_actions &= !5u8` — the only place they're cleared. Taking the newest entry alone
+would silently drop a split or a cast whenever one datagram is lost.
 
 ### Binary Snapshot Format
 
@@ -238,30 +260,41 @@ All values are **little-endian**.
 
 Game constants in `main.rs` and `index.html` MUST stay in sync:
 
-| Constant                  | Server (`main.rs`)   | Client (`index.html`)     |
-|---------------------------|----------------------|---------------------------|
-| Movement speed            | `SPEED` = 10.0 px/tick | `PX_PER_TICK` = 10      |
-| Tick interval             | `TICK_MS` = 50 (20 Hz) | `TICK_MS` = 50           |
-| Player radius             | `PLAYER_RADIUS` = 8.0 | `RADIUS` = 8              |
-| Bullet radius             | `BULLET_RADIUS` = 3.0 | `BULLET_R` = 3            |
-| Canvas size               | `W`/`H` = 600×300    | `CW`/`CH` = 600×300       |
+| Constant        | Server (`main.rs`)        | Client (`index.html`) |
+|-----------------|---------------------------|-----------------------|
+| Tick interval   | `TICK_MS` = 50 (20 Hz)    | `TICK_MS` = 50        |
+| Map size        | `MAP_W`/`MAP_H` = 5000    | `MAP_W`/`MAP_H` = 5000|
+| Radius curve    | `RADIUS_FACTOR` = 5.0     | `RADIUS_FACTOR` = 5.0 |
+| Cursor distance | `CURSOR_DISTANCE` = 200   | `CURSOR_DISTANCE`     |
+| Storm easing    | `STORM_R_SPEED` = 13, `STORM_C_SPEED` = 11 | same |
+| Storm floor     | `STORM_MIN_RADIUS` = 400  | `STORM_MIN_RADIUS` = 400 |
+| Nova radius     | `NOVA_RADIUS` = 420       | `NOVA_RADIUS` = 420   |
+| Ability cooldown| `ABILITY_COOLDOWN_TICKS` = 160 | `ABILITY_COOLDOWN_TICKS` = 160 |
 
-### Server-only constants
+### Storm constants (server)
 
-| Constant           | Value | Description                                    |
-|--------------------|-------|------------------------------------------------|
-| `BULLET_SPEED`     | 15.0  | Projectile speed (px/tick)                     |
-| `BULLET_TTL`       | 30    | Projectile lifetime (ticks = 1.5s)             |
-| `RESPAWN_TICKS`    | 40    | Death timer (ticks = 2s)                       |
-| `HISTORY_LEN`      | 20    | Position history depth for lag comp (1s)       |
-| `VISIBILITY_RADIUS`| 1000.0| Interest management radius (covers full map)   |
+| Constant              | Value | Description                                        |
+|-----------------------|-------|----------------------------------------------------|
+| `STORM_PERIOD_TICKS`  | 300   | 15s between shrinks                                |
+| `STORM_SHRINK_STEP`   | 400.0 | Radius removed per period                          |
+| `STORM_MIN_RADIUS`    | 400.0 | Final zone size                                    |
+| `STORM_CENTER_PULL`   | 0.6   | How far the centre moves toward the focus per shrink |
+| `STORM_DRAIN_FRAC`    | 0.06  | Fraction of cell mass drained per second outside   |
+| `STORM_DRAIN_MIN`     | 2.0   | Mass/sec floor so small cells still feel it        |
+| `CELL_MIN_MASS`       | 1.0   | Cells drained below this are removed               |
 
-### Client-only constants
+### Ability constants (server)
 
-| Constant           | Value | Description                                    |
-|--------------------|-------|------------------------------------------------|
-| `INTERP_DELAY_MS`  | 100   | Interpolation buffer delay (2 ticks behind)    |
-| `SPEED_PX_S`       | 200   | Movement speed in px/sec (for frame-rate-independent prediction) |
+| Constant                 | Value | Description                              |
+|--------------------------|-------|------------------------------------------|
+| `ABILITY_COOLDOWN_TICKS` | 160   | 8s, shared by every class                |
+| `ABILITY_MIN_MASS`       | 25.0  | Casting below this is blocked            |
+| `BLINK_DISTANCE`         | 260.0 | Wizard teleport distance                 |
+| `BULWARK_TICKS`          | 60    | Tank uneatable duration (3s)             |
+| `DASH_TICKS` / `DASH_SPEED_MUL` | 40 / 2.1 | Glass Cannon burst (2s)         |
+| `NOVA_RADIUS`            | 420.0 | Cryomancer blast radius                  |
+| `NOVA_SLOW_TICKS` / `SLOW_SPEED_MUL` | 50 / 0.45 | Slow duration (2.5s) and factor |
+| `RECALL_PULL`            | 55.0  | Units each Ranger cell is yanked inward  |
 
 ## Deployment
 
@@ -348,11 +381,71 @@ Both agents should read the actual source files (not just CLAUDE.md) to ensure a
 - Chat messages from players are prefixed with `Player N:` on the server side
 - System messages (kills) start with `*` and use sender_id `u64::MAX`
 
+## Forest-run crossover
+
+`forest-run/` is a vendored copy of https://github.com/Acherchu/forest-run (no LICENSE
+upstream). It is **not** built or served — it's a reference for porting mechanics into
+the arena. Two systems have been ported so far.
+
+### Storm (shrinking safe zone)
+
+A `Storm` on `World`: current `(cx, cy, r)` eases toward a target `(tcx, tcy, tr)` at
+capped per-tick rates, so the edge slides instead of teleporting on each shrink.
+
+Forest-run deals **flat HP damage**; the arena has no HP, only mass. So the drain is
+`max(6%/s of the cell's mass, 2/s)` — a flat rate would delete a 10-mass cell instantly
+and mean nothing to a 5000-mass one. Cells drained below `CELL_MIN_MASS` are removed,
+which drops the player into the **existing** death sweep (`cells.is_empty()`) with no
+killer. No separate death path.
+
+Two deliberate divergences from upstream:
+
+1. **The zone reopens.** Forest-run ends the match when the storm finishes closing. This
+   arena is a persistent room with no match lifecycle, so a one-way collapse leaves a
+   5000×5000 map permanently uninhabitable outside a 400-unit circle (and starves bots
+   below the ability mass threshold). Once at minimum it holds one period, then resets to
+   full via `Storm::new()` and announces `!event:storm_reset`. Full cycle ≈ 2m15s.
+2. **The final zone is randomised.** Forest-run always converges on the map centre because
+   its P2P peers had to agree without a server. We're authoritative and broadcast the
+   centre, so each cycle picks a fresh `focus_x/focus_y` to converge on.
+
+Bots caught outside abandon their AI target and run for the centre (section 13b).
+
+### Classes & abilities
+
+Forest-run's kits are built on HP, damage and crit — none of which exist here. Each
+ability instead **spends a slice of the caster's mass**, which is already the game's core
+tradeoff. Five classes, one ability each, shared 8s cooldown:
+
+| id | Class | Ability | Effect | Cost |
+|----|-------|---------|--------|------|
+| 0 | Wizard | Blink | Teleports every cell by the same offset (keeps blob shape) | 9% |
+| 1 | Tank | Bulwark | `invuln_ticks` short-circuits the eat check | 13% |
+| 2 | Glass Cannon | Dash | Speed multiplier into `speed_for_mass` | 16% |
+| 3 | Cryomancer | Frost Nova | Slows every rival within `NOVA_RADIUS` | 10% |
+| 4 | Ranger | Recall | Yanks split cells toward centre of mass | 7% |
+
+Cost is charged **proportionally across all cells**, so a split player doesn't lose one
+whole cell. Frost Nova is the only ability that reaches across players, so it's queued
+during the per-player loop and applied after it (borrow checker).
+
+Abilities are **not locally predicted** — like split and eject, they resolve on the next
+snapshot. `applyInputStep()` in the client is the hook if that ever changes.
+
+State reaches the client two ways: your own via snapshot entity type 8
+(`ENTITY_SELF_ABILITY`, 6 bytes, always included — a culled cooldown readout would look
+broken), and everyone's class via the `!pclasses:` reliable broadcast.
+
 ## Gotchas
 
 - **Client hardcodes WebTransport port to 443** — changing `WT_PORT` on the server without updating the client `wtPort` constant will break the connection
 - **HTTPS cert is self-signed** — browsers will show a security warning; the client uses `serverCertificateHashes` to pin the cert hash
-- **Shoot is edge-triggered** — `prev_input` tracking in `tick_room()` means holding Space fires once, not continuously
+- **The cert is regenerated on every start unless `WT_CERT_DIR` is set** — which invalidates the browser exception and forces a fresh click-through after every rebuild. Chrome's security interstitial also cannot be dismissed by automation, so browser-driven testing stalls without it. Always set `WT_CERT_DIR=.dev-cert` locally.
+- **Split and ability are edge-triggered** — see the input bitmask section; both are OR-ed across unapplied redundant entries so packet loss can't swallow them
 - **Player IDs are `u64` internally but truncated to `u16` in snapshots** — limits to 65535 unique IDs per snapshot
 - **Temp PEM files** written to `$TMPDIR/wt-cert.pem` and `$TMPDIR/wt-key.pem` on every startup
-- **Player spawns at center** (W/2, H/2) on both initial join and respawn after death
+- **Spawns use `safe_spawn_pos()`**, not the map centre — it samples uniformly *inside the storm's safe zone* (with a `SPAWN_STORM_MARGIN` buffer) and picks a spot clear of other players. Sampling the whole map would be an instant death sentence once the zone has shrunk. It takes `&Storm`, so every call site needs the world's storm.
+- **The reliable stream loop drains `leftover` before reading** — the handshake read can pull `!room:` and whatever followed it (e.g. `!class:`) in one chunk. Reading first would strand that second message until the client happened to send something else.
+- **Respawn re-sends the class.** If a dead player has already been evicted from the world, `!respawn` rebuilds it with `Player::new()`, which would otherwise silently reset the class to Wizard.
+- **`MIN_PLAYERS` defaults to 150 bots** — a fresh 10-mass spawn will almost always be eaten before reaching `ABILITY_MIN_MASS`. Set `MIN_PLAYERS=6` when testing abilities by hand.
+- **Client prediction runs in whole server ticks**, not fractional frame deltas — the server re-derives its distance damping every discrete tick, so scaling one step by frame time drifts near the target point. Display interpolates between the last two steps.

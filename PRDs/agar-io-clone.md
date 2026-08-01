@@ -602,12 +602,51 @@ const MAX_CHAT_MSG_LEN: usize = 200;
 const MAX_STREAM_BUFFER: usize = 65536;
 const STREAM_MSG_RATE_TICKS: u32 = 4;       // 200ms between chat messages
 
-const MIN_PLAYERS: usize = 150;             // bot target count (bots fill up to this)
+// Bot target count. NOT a const — read once from the MIN_PLAYERS env var:
+//   fn min_players() -> usize { static V: OnceLock<usize>; ...unwrap_or(150) }
 
 const TICK_LOG_CAP: usize = 1200;           // 60 seconds of samples
+
+// --- Storm (forest-run crossover) ---
+const STORM_PERIOD_TICKS: u32 = 300;        // 15s between shrinks
+const STORM_SHRINK_STEP: f32 = 400.0;       // radius removed per period
+const STORM_MIN_RADIUS: f32 = 400.0;        // final zone size
+const STORM_CENTER_PULL: f32 = 0.6;         // fraction of the way toward the focus per shrink
+const STORM_R_SPEED: f32 = 13.0;            // radius units/tick (forest-run's 260 px/s)
+const STORM_C_SPEED: f32 = 11.0;            // centre units/tick (forest-run's 220 px/s)
+const STORM_DRAIN_FRAC: f32 = 0.06;         // fraction of cell mass drained per second outside
+const STORM_DRAIN_MIN: f32 = 2.0;           // mass/sec floor so small cells still feel it
+const CELL_MIN_MASS: f32 = 1.0;             // cells drained below this are removed
+
+// --- Classes & abilities (forest-run crossover) ---
+const CLASS_WIZARD: u8 = 0;
+const CLASS_TANK: u8 = 1;
+const CLASS_GLASS: u8 = 2;
+const CLASS_CRYO: u8 = 3;
+const CLASS_RANGER: u8 = 4;
+const CLASS_COUNT: u8 = 5;
+
+const ABILITY_COOLDOWN_TICKS: u16 = 160;    // 8s, shared by every class
+const ABILITY_MIN_MASS: f32 = 25.0;         // casting below this is blocked
+const BLINK_DISTANCE: f32 = 260.0;
+const BULWARK_TICKS: u8 = 60;               // 3s uneatable
+const DASH_TICKS: u8 = 40;                  // 2s
+const DASH_SPEED_MUL: f32 = 2.1;
+const NOVA_RADIUS: f32 = 420.0;
+const NOVA_SLOW_TICKS: u8 = 50;             // 2.5s
+const SLOW_SPEED_MUL: f32 = 0.45;
+const RECALL_PULL: f32 = 55.0;
+
+// Priced against how much each ability swings a fight
+fn ability_cost_frac(class_id: u8) -> f32 {
+    match class_id {
+        CLASS_GLASS => 0.16, CLASS_TANK => 0.13, CLASS_CRYO => 0.10,
+        CLASS_WIZARD => 0.09, _ => 0.07,
+    }
+}
 ```
 
-**Important**: Entity types 2, 3, 5, 6, 8 are NOT used. Leaderboard (was 6), server stats (was 8), and viruses (was 5) have been moved to the reliable bidirectional stream as text messages. This dramatically reduces datagram size.
+**Important**: Entity types 2, 3, 5, 6 are NOT used. Leaderboard (was 6) and viruses (was 5) have been moved to the reliable bidirectional stream as text messages. This dramatically reduces datagram size. **Type 8 is now `ENTITY_SELF_ABILITY`** (6 bytes, always included).
 
 ---
 
@@ -1100,6 +1139,173 @@ Clicking on the "[Debug Dashboard]" text in the HUD (coordinates checked: x=10..
 
 ---
 
+## 6.17 Forest-Run Crossover: Storm and Abilities
+
+`forest-run/` is a vendored reference copy (not built, not served). Two of its systems are
+ported into the arena. The central translation problem: forest-run is built on **HP,
+damage and crit**, none of which exist in agar.io. The arena's only currency is **mass**,
+so every ported mechanic is re-expressed in mass.
+
+### Storm (shrinking safe zone)
+
+```rust
+struct Storm {
+    cx: f32, cy: f32, r: f32,        // current, eased
+    tcx: f32, tcy: f32, tr: f32,     // target
+    timer: u32,                       // ticks to next shrink
+    focus_x: f32, focus_y: f32,       // where this cycle converges
+}
+```
+
+`Storm::new()`: centre = map centre, `r = hypot(MAP_W/2, MAP_H/2)` (covers the whole map,
+so there is no storm at t=0), `timer = STORM_PERIOD_TICKS`, and a random focus point at
+least `STORM_MIN_RADIUS * 1.5` from each edge.
+
+`Storm::step() -> (shrank, reopened)`, once per tick:
+1. `timer = timer.saturating_sub(1)`.
+2. When it hits 0, reset it to `STORM_PERIOD_TICKS`, then:
+   - if `tr > STORM_MIN_RADIUS + 1.0`: `tr = (tr - STORM_SHRINK_STEP).max(STORM_MIN_RADIUS)`,
+     and move the target centre a fraction `STORM_CENTER_PULL` toward `(focus_x, focus_y)`.
+     Return `shrank = true`.
+   - else: `*self = Storm::new()`, return `reopened = true`.
+3. Ease current toward target, capped at `STORM_R_SPEED` (radius) and `STORM_C_SPEED`
+   (centre) per tick, so the edge slides rather than teleporting.
+
+**Why it reopens** (divergence from upstream): forest-run ends the match when the storm
+finishes closing. This arena is a persistent room with no match lifecycle, so a one-way
+collapse leaves a 5000x5000 map permanently uninhabitable outside a 400-unit circle, and
+starves every bot below the ability mass threshold. Holding one period at minimum and then
+resetting gives a repeating ~2m15s cycle.
+
+**Why the focus is randomised** (divergence from upstream): forest-run always converges on
+the map centre because its P2P peers had to agree on the final zone without a server. This
+build is authoritative and broadcasts the centre, so there is nothing to keep in sync.
+
+**Damage.** Placed in `tick_room()` after eating (so positions are final) and *before* the
+`cells.is_empty()` death sweep, so a drained player dies the same tick through the existing
+path with no killer:
+
+```rust
+let drain_frac = STORM_DRAIN_FRAC * TICK_MS as f32 / 1000.0;
+let drain_min  = STORM_DRAIN_MIN  * TICK_MS as f32 / 1000.0;
+for each alive player, for each cell outside the circle:
+    cell.mass -= (cell.mass * drain_frac).max(drain_min);
+then player.cells.retain(|c| c.mass > CELL_MIN_MASS);
+if now empty -> emit "!event:storm_kill:{name}"
+```
+
+A flat HP-style rate is wrong here: it would delete a 10-mass cell instantly and be
+irrelevant to a 5000-mass one. Proportional-with-a-floor scales across the whole range.
+
+**Bots** (section 13b of the tick): any bot whose centre of mass is outside the zone
+overrides its AI target with a unit vector toward `(storm.cx, storm.cy)`.
+
+**Broadcast**: `!storm:cx:cy:r:tcx:tcy:tr:timer` every 10 ticks. Both current *and* target
+are sent so the client can run the identical easing locally between updates instead of
+visibly stepping at 2 Hz.
+
+### Classes and abilities
+
+Five classes, one ability each, one shared cooldown. `Player` gains:
+
+```rust
+class_id: u8, ability_cd: u16,
+dash_ticks: u8, slow_ticks: u8, invuln_ticks: u8,
+```
+
+All four timers decrement at the top of the per-player movement loop.
+
+| id | Class | Ability | Implementation | Cost |
+|----|-------|---------|----------------|------|
+| 0 | Wizard | Blink | Add `dir * BLINK_DISTANCE` to **every** cell (same offset, so the blob keeps its shape); clamp to map. No-op if no direction. | 9% |
+| 1 | Tank | Bulwark | `invuln_ticks = BULWARK_TICKS`; the eat check returns early if the victim has `invuln_ticks > 0` | 13% |
+| 2 | Glass Cannon | Dash | `dash_ticks = DASH_TICKS`; multiplies `speed_for_mass()` by `DASH_SPEED_MUL` | 16% |
+| 3 | Cryomancer | Frost Nova | Queued as `(caster, x, y)`, applied after the player loop: every other player with a cell within `NOVA_RADIUS` gets `slow_ticks = NOVA_SLOW_TICKS`. Broadcasts `!nova:` | 10% |
+| 4 | Ranger | Recall | Move each cell up to `RECALL_PULL` toward centre of mass. No-op with fewer than 2 cells. | 7% |
+
+Speed multipliers are **multiplicative**, so a dashing player who gets frozen lands
+somewhere sensible in between.
+
+Gating and cost, applied in the movement loop after eject:
+
+```rust
+if actions & 4 != 0 && ability_cd == 0 && !cells.is_empty() && total_mass >= ABILITY_MIN_MASS {
+    ...run the class effect; some set cast = false (no direction, not split)...
+    if cast {
+        let frac = ability_cost_frac(class_id);
+        for cell in &mut cells { cell.mass = (cell.mass * (1.0 - frac)).max(CELL_MIN_MASS + 0.5); }
+        ability_cd = ABILITY_COOLDOWN_TICKS;
+    }
+}
+```
+
+Charging proportionally across all cells means a split player doesn't lose one whole cell
+to a cast.
+
+**Frost Nova must be queued**, not applied inline — it is the only ability that reaches
+across players, and the enclosing loop already holds a mutable borrow of one player.
+
+**Input.** Ability is action **bit 2** (value 4), edge-triggered exactly like split. The
+datagram reader OR-s `actions & 5` across every unapplied redundant entry and preserves
+unconsumed bits via `prev_actions = (prev_actions & 5) | edge_bits | (actions & 2)`;
+`tick_room()` clears them with `prev_actions &= !5u8`. Without this, one lost datagram
+silently swallows a cast even though the client retransmitted it.
+
+**Not locally predicted.** Like split and eject, abilities resolve on the next snapshot.
+Blink creates no new entity but does move you, so predicting it would mean mispredicting a
+teleport; the client instead lets the snapshot correct it through the normal reconciliation
+path.
+
+**Class selection** is `!class:N` on the reliable stream, sent on join and on every change.
+Changing class resets `ability_cd` to full so a charge can't be banked by switching.
+
+**Client state delivery**, two channels:
+- Your own: snapshot entity type 8 `ENTITY_SELF_ABILITY`, 6 bytes
+  `[u8 class_id, u16 ability_cd, u8 dash, u8 slow, u8 invuln]`, always included (a culled
+  cooldown readout would look broken). Safe to add because the parser reads a per-entity
+  size and skips unknown types.
+- Everyone's class: `!pclasses:id:c;id:c;...` on the reliable stream every 40 ticks. Far
+  cheaper than a byte on every cell in every snapshot, and self-healing for late joiners.
+
+### Three ordering/lifecycle traps this design creates
+
+These are easy to get wrong and all three produce silent, confusing failures:
+
+1. **`safe_spawn_pos()` must be storm-aware.** Signature is
+   `(players, storm: &Storm, min_dist) -> (f32, f32)`. Sample uniformly inside the safe
+   disc (`r = usable_r * sqrt(rand)`, angle uniform) with a `SPAWN_STORM_MARGIN` buffer,
+   clamped to the map; fall back to the zone centre when the zone is tiny. Sampling the
+   whole map means players spawn into the storm and are drained on arrival once the zone
+   has shrunk — which looks like "the game kills me instantly for no reason".
+2. **The reliable stream loop must drain `leftover` BEFORE `recv.read()`.** The handshake
+   read pulls `!room:` plus whatever the client pipelined behind it (here `!class:`) in one
+   chunk. If the main loop reads first, that second message sits unprocessed until more
+   bytes happen to arrive — so the class silently never applies on join.
+3. **`!respawn` can rebuild the player.** If a dead player was already evicted from the
+   world, the respawn branch does `players.insert(id, Player::new(...))`, resetting
+   `class_id` to the default. The client must re-send `!class:` alongside `!respawn`.
+
+**Bots** get `class_id = rand % CLASS_COUNT` at spawn. They cast when escaping the storm
+(Wizard/Glass only) or at ~1%/tick otherwise — deliberately simple rather than pretending
+the AI can time abilities well.
+
+### Client rendering
+
+- **Storm**: drawn in world space last, so it tints everything it has swallowed. A screen-
+  sized rect with the circle punched out via `fill("evenodd")`, plus a solid current edge
+  and a dashed target ring. Skipped entirely when the zone still covers the view.
+- **Storm HUD**: shrink countdown, and a pulsing "IN THE STORM" warning when your first
+  cell is outside.
+- **Minimap**: current zone solid, incoming zone dashed, both clipped to the minimap rect.
+- **Ability badge**: class emoji, cooldown sweep filling bottom-up, seconds remaining, and
+  stacked active-effect labels. Positioned at `x = 210` to clear the debug panel
+  (`x = 10`, 190 wide), which draws *after* it and would otherwise bury it.
+- **Frost Nova**: expanding ring over 600 ms, `NOVA_RADIUS * t`, fading out.
+- **Enemy class**: emoji prefixed to names on cells and in the leaderboard.
+- **Touch**: an ability button above the split button; the badge doubles as its face.
+
+---
+
 ## 7. Environment Variables
 
 | Env var    | Default     | Description |
@@ -1107,6 +1313,8 @@ Clicking on the "[Debug Dashboard]" text in the HUD (coordinates checked: x=10..
 | `WT_PORT`  | `4433`      | WebTransport (QUIC/UDP) port |
 | `HTTP_PORT`| `8080`      | HTTPS server port |
 | `WT_HOST`  | `localhost` | Hostname for SAN (cert always includes localhost, 127.0.0.1, ::1) |
+| `MIN_PLAYERS` | `150`    | Bots maintained per room. Read once via `OnceLock`. Set low for local testing. |
+| `WT_CERT_DIR` | *(unset)* | If set, persist the self-signed cert to `<dir>/dev-cert.pem` + `dev-key.pem` and reuse it on subsequent starts via `Identity::load_pemfiles()`. Without it the cert regenerates every start, invalidating the browser's security exception. Falls back to generating (and saving) if the files are absent or unreadable. |
 
 ---
 

@@ -1,6 +1,6 @@
 # Agar.io Clone
 
-A faithful multiplayer recreation of [agar.io](https://agar.io) built on WebTransport (HTTP/3 + QUIC). Rust server, vanilla JS client, no frameworks.
+A multiplayer agar.io built on WebTransport (HTTP/3 + QUIC), with a battle-royale storm and class abilities crossed over from [forest-run](https://github.com/Acherchu/forest-run). Rust server, vanilla JS client, no frameworks.
 
 ![Agar.io gameplay](screenshot.png)
 
@@ -12,6 +12,11 @@ A faithful multiplayer recreation of [agar.io](https://agar.io) built on WebTran
 ```bash
 cargo run
 # open https://localhost:8080
+
+# Recommended for development — reuse the cert across restarts (so the browser
+# security exception survives a rebuild) and cut the bot count down to something
+# you can actually survive long enough to test abilities against:
+WT_CERT_DIR=.dev-cert MIN_PLAYERS=6 cargo run
 ```
 
 Pick a name and a room on the lobby screen, then hit **Play**. The server listens on `:8080` (HTTPS game page) and `:4433` (WebTransport/QUIC over UDP). The cert is self-signed, so the browser will warn on the HTTPS page — accept it once; the WebTransport connection itself is pinned by SHA-256 hash and needs no warning.
@@ -35,6 +40,31 @@ Pick a name and a room on the lobby screen, then hit **Play**. The server listen
 - Death spectating -- camera follows your killer for 5 seconds before the death screen appears
 - Dynamic pellet scaling -- base 750 pellets plus 75 per connected human player, keeping food density healthy as the lobby fills
 - Clumped pellet distribution -- 15% of pellets spawn in clusters around map hotspots for strategic high-value areas
+
+**Battle Royale Storm** (ported from forest-run)
+- A circular safe zone shrinks every 15 seconds, pulling toward a randomised focus point so no two cycles end in the same place
+- Caught outside, your cells lose `max(6%/s of their mass, 2/s)` -- forest-run deals flat HP damage, but there's no HP here, so the drain scales with mass. A flat rate would delete a small cell instantly and mean nothing to a whale
+- Drained to nothing, you die through the normal death path (no killer, kill feed says "lost to the storm")
+- Once fully closed the zone holds briefly, then **reopens** -- this is a persistent room with no match end, so a one-way collapse would leave the map permanently uninhabitable. Full cycle is about 2m15s
+- Bots caught outside abandon whatever they were chasing and run for the centre
+- The edge, the incoming target ring, and a shrink countdown are drawn in-world, on the minimap, and in the HUD
+
+**Classes & Abilities** (ported from forest-run)
+
+Forest-run's kits are built on HP, damage and crit -- none of which exist in agar.io. Every ability instead spends a slice of your own mass, which is already the core tradeoff of the game. Shared 8s cooldown; casting below 25 mass is blocked.
+
+| Class | Ability | Effect | Cost |
+|-------|---------|--------|------|
+| Wizard | Blink | Teleport 260 units toward the cursor (every cell moves together, so your blob keeps its shape) | 9% |
+| Tank | Bulwark | Cannot be eaten for 3s | 13% |
+| Glass Cannon | Dash | 2.1x speed for 2s | 16% |
+| Cryomancer | Frost Nova | Slow every rival within 420 units for 2.5s | 10% |
+| Ranger | Recall | Yank your split cells back toward each other | 7% |
+
+- Cost is charged proportionally across all your cells, so splitting doesn't mean losing a whole one to a cast
+- Enemy classes are shown as an emoji on their cells and in the leaderboard, so you can play around a Tank or a Cryomancer before they commit
+- Bots get a random class and will burn Blink or Dash to escape the storm
+- Your pick persists between matches via localStorage
 
 **Networking**
 - Authoritative server at 20 Hz tick rate
@@ -80,7 +110,10 @@ All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame
 - Lobby screen with name and room selection
 - Dark theme toggle (persists via localStorage), applies to lobby, game background, and grid
 - Wobble/jelly cell physics for visual flair (layered sine waves, 30 boundary points per cell)
-- On-screen Split / Eject buttons on touch devices
+- On-screen Split / Ability / Eject buttons on touch devices
+- Class ability badge with cooldown sweep and active-effect labels (Bulwark / Dash / Slowed)
+- Class picker in the lobby, with the selected class and its ability cost described inline
+- Storm HUD: shrink countdown, a pulsing warning while you're caught outside, and both current and incoming zone rings on the minimap
 
 **Debug Dashboard**
 - Available at `/debug` endpoint (clickable link in the in-game HUD)
@@ -98,10 +131,11 @@ All smoothing factors use the `1 - 0.5^(dt/halflife)` formula, making them frame
 | **Mouse** | Move toward cursor |
 | **Space** | Split |
 | **W** | Eject mass (hold to repeat, server-rate-limited) |
+| **Q** | Class ability |
 | **Touch** | Drag to move (mobile) |
-| **Split / Eject buttons** | On-screen buttons on touch devices |
+| **Split / Ability / Eject buttons** | On-screen buttons on touch devices |
 
-**Objective:** grow as large as you can. Eat pellets to grow slowly, eat smaller players to grow fast, and stay away from anything more than ~10% bigger than you. Splitting doubles your reach but halves each cell -- and you cannot merge back for 30 seconds.
+**Objective:** grow as large as you can, and stay inside the storm. Eat pellets to grow slowly, eat smaller players to grow fast, and stay away from anything more than ~10% bigger than you. Splitting doubles your reach but halves each cell -- and you cannot merge back for 30 seconds. Your ability costs mass, so casting makes you smaller and easier to eat: the question is always whether the escape is worth the shrink.
 
 ## Browser Support
 
