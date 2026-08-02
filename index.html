@@ -135,6 +135,11 @@
 
   let mine = null;      // {hp,maxHp,class,cdQ,cdE,cdR,atkCd,flags,lastInputSeq}
   let predX = 0, predY = 0, errX = 0, errY = 0;
+  // Prediction advances one whole server tick at a time (so it replays exactly what was
+  // sent), but the display runs at 60+ Hz. Keep the previous step and the time it was
+  // taken so rendering can interpolate between them — otherwise your own character moves
+  // in 20 Hz jumps while everyone else, coming through the interpolation buffer, is smooth.
+  let prevX = 0, prevY = 0, stepTime = 0;
   let camX = 0, camY = 0;
   let aim = 0;
 
@@ -151,6 +156,10 @@
   const keys = {};
   let smoothRtt = 0, clockOffset = null;
   const inputSendTimes = new Map();
+  let serverStats = null;
+  let fps = 0, fpsAcc = 0, fpsFrames = 0;
+  let packetCount = 0, lostPackets = 0;
+  let debugPanel = null;   // hit region for the [Debug Dashboard] link
 
   // ===== Deterministic scenery =====
   // The server sends a seed; every client grows the identical forest from it, so
@@ -386,6 +395,10 @@
       if (parseInt(line.slice(6), 10) === myId) onDeath();
     } else if (line.startsWith('!alive:')) {
       aliveCount = parseInt(line.slice(7), 10) || 0;
+    } else if (line.startsWith('!stats:')) {
+      const p = line.slice(7).split(':').map(Number);
+      serverStats = { tickUs:p[0], actors:p[1], budgetPct:p[2], memKb:p[3], peakUs:p[4],
+                      projectiles:p[5], areas:p[6], clients:p[7], bots:p[8] };
     } else if (line.startsWith('!leaders:')) {
       leaders = line.slice(9).split(';').filter(Boolean).map(e => {
         const [id, al, hp] = e.split(':').map(Number);
@@ -480,6 +493,9 @@
     }
 
     if (tick <= lastSnapTick) return;
+    // Tick gaps are dropped datagrams — the server sends one per tick per client.
+    if (lastSnapTick > 0 && tick > lastSnapTick + 1) lostPackets += tick - lastSnapTick - 1;
+    packetCount++;
     lastSnapTick = tick;
     hideStatus();
 
@@ -501,6 +517,15 @@
       if ((sSelf.flags & AF_ALIVE) !== 0 && !alive) {
         alive = true;
         document.getElementById('death').style.display = 'none';
+        // Fresh spawn: snap prediction, its interpolation anchor and the camera to the
+        // server position, or the first frames would slide across the map from where
+        // we died.
+        const m = sActors.find(a => a.id === myId);
+        if (m) {
+          predX = prevX = m.x; predY = prevY = m.y;
+          errX = errY = 0; camX = m.x; camY = m.y;
+        }
+        inputBuffer.length = 0;
       }
       reconcile(sActors, sSelf);
     }
@@ -526,6 +551,10 @@
     // instead of snapping.
     errX += beforeX - predX;
     errY += beforeY - predY;
+    // Shift the interpolation anchor by the same amount, or the next few frames would
+    // lerp from a stale position and undo the smoothing.
+    prevX += predX - beforeX;
+    prevY += predY - beforeY;
   }
 
   // One fixed server tick of local movement. Must match sim::tick_movement exactly.
@@ -553,6 +582,12 @@
     aim = Math.atan2(e.clientY - cv.height / 2, e.clientX - cv.width / 2);
   });
   cv.addEventListener('mousedown', e => {
+    // Clicking the stats panel opens the dashboard rather than swinging.
+    if (debugPanel && e.clientX >= debugPanel.x && e.clientX <= debugPanel.x + debugPanel.w &&
+        e.clientY >= debugPanel.y && e.clientY <= debugPanel.y + debugPanel.h) {
+      window.open('/debug', '_blank');
+      return;
+    }
     if (e.button === 0) pendingActions |= ACT_ATTACK;
   });
 
@@ -605,7 +640,11 @@
       while (inputBuffer.length > 10) inputBuffer.shift();
       inputSendTimes.set(inputSeq, performance.now());
 
-      if (alive) stepMove(mv.x, mv.y);
+      if (alive) {
+        prevX = predX; prevY = predY;
+        stepMove(mv.x, mv.y);
+        stepTime = performance.now();
+      }
 
       const n = Math.min(inputBuffer.length, 3);
       const buf = new ArrayBuffer(9 + n * 4);
@@ -669,6 +708,8 @@
     const now = performance.now();
     const dt = Math.min(now - lastFrame, 100);
     lastFrame = now;
+    fpsAcc += dt; fpsFrames++;
+    if (fpsAcc >= 500) { fps = Math.round(fpsFrames * 1000 / fpsAcc); fpsAcc = 0; fpsFrames = 0; }
     stepStorm(dt);
 
     // Error decay: 100ms halflife
@@ -677,7 +718,11 @@
     if (Math.abs(errX) < 0.05) errX = 0;
     if (Math.abs(errY) < 0.05) errY = 0;
 
-    const dispX = predX + errX, dispY = predY + errY;
+    // Interpolate between the last two prediction steps so own movement is as smooth as
+    // the frame rate, not the 20 Hz tick rate.
+    const alpha = Math.max(0, Math.min(1, (now - stepTime) / TICK_MS));
+    const dispX = prevX + (predX - prevX) * alpha + errX;
+    const dispY = prevY + (predY - prevY) * alpha + errY;
     camX += (dispX - camX) * (1 - Math.pow(0.5, dt / 60));
     camY += (dispY - camY) * (1 - Math.pow(0.5, dt / 60));
 
@@ -908,6 +953,32 @@
     }
     cx.restore();
 
+    // Network + server stats panel (bottom-left). Click it to open /debug.
+    {
+      const px = 10, pw = 214, ph = serverStats ? 116 : 62;
+      const py = cv.height - ph - 10;
+      debugPanel = { x:px, y:py, w:pw, h:ph };
+      cx.fillStyle = 'rgba(0,0,0,0.42)';
+      wRoundRect(px, py, pw, ph, 6); cx.fill();
+      cx.font = '11px monospace'; cx.textAlign = 'left'; cx.textBaseline = 'alphabetic';
+      const loss = packetCount > 0 ? (lostPackets / (packetCount + lostPackets) * 100) : 0;
+      let ly = py + 16;
+      cx.fillStyle = '#0f0';
+      cx.fillText(`FPS: ${fps} | RTT: ${Math.round(smoothRtt)}ms`, px + 8, ly); ly += 14;
+      cx.fillText(`Loss: ${loss.toFixed(1)}% | Interp: ${INTERP_DELAY_MS}ms (buf ${interpBuffer.length})`, px + 8, ly); ly += 14;
+      if (serverStats) {
+        const bp = serverStats.budgetPct;
+        cx.fillStyle = bp > 80 ? '#f44' : bp > 50 ? '#ff0' : '#0f0';
+        cx.fillText(`Tick: ${serverStats.tickUs}us (${bp}% budget)`, px + 8, ly); ly += 14;
+        cx.fillStyle = '#0f0';
+        cx.fillText(`Peak: ${serverStats.peakUs}us | Mem: ${(serverStats.memKb/1024).toFixed(1)}MB`, px + 8, ly); ly += 14;
+        cx.fillText(`Actors: ${serverStats.actors} | Proj: ${serverStats.projectiles} | Area: ${serverStats.areas}`, px + 8, ly); ly += 14;
+        cx.fillText(`${serverStats.clients} players | ${serverStats.bots} bots`, px + 8, ly); ly += 14;
+      }
+      cx.fillStyle = '#4af';
+      cx.fillText('[Debug Dashboard]', px + 8, ly);
+    }
+
     // Touch stick
     if (stick) {
       cx.globalAlpha = 0.3; cx.fillStyle = '#fff';
@@ -970,7 +1041,9 @@
     document.getElementById('death').style.display = 'none';
   };
 
-  window.__fr = () => ({ mine, alive, myId, predX, predY, storm, aliveCount, actors: (interpBuffer.at(-1)||{actors:[]}).actors.length, projectiles: projectiles.length, areas: areas.length, scenery: scenery.length, rtt: smoothRtt, feed: killFeed.map(k=>k.text) });
+  window.__fr = () => ({ mine, alive, myId, predX, predY, prevX, prevY, stepTime,
+    dispX: prevX + (predX - prevX) * Math.max(0, Math.min(1, (performance.now() - stepTime) / TICK_MS)) + errX,
+    fps, serverStats, storm, aliveCount, actors: (interpBuffer.at(-1)||{actors:[]}).actors.length, projectiles: projectiles.length, areas: areas.length, scenery: scenery.length, rtt: smoothRtt, feed: killFeed.map(k=>k.text) });
 
   requestAnimationFrame(frame);
 })();
