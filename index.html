@@ -1,1774 +1,979 @@
 <!DOCTYPE html>
 <html>
 <head>
-  <title>Agar.io</title>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-    body { overflow: hidden; background: #111; font-family: sans-serif; }
-    canvas { position: absolute; inset: 0; }
-    #lobby {
-      position: absolute; inset: 0; display: flex; flex-direction: column;
-      align-items: center; justify-content: center; background: #f2fbf2; z-index: 10;
-    }
-    #lobby h1 { font-size: 48px; margin-bottom: 8px; color: #333; }
-    #lobby p { color: #666; margin-bottom: 24px; font-size: 14px; }
-    #lobby input {
-      padding: 10px; font-size: 16px; width: 240px; margin-bottom: 10px;
-      border: 1px solid #ccc; border-radius: 4px; text-align: center;
-    }
-    #lobby button {
-      padding: 12px 40px; font-size: 18px; font-weight: bold; cursor: pointer;
-      background: #4CAF50; color: white; border: none; border-radius: 4px;
-      margin-top: 8px;
-    }
-    #lobby button:hover { background: #45a049; }
-    #lobby input:focus { outline: none; border-color: #4CAF50; }
-    #lobby .hint { color: #999; font-size: 12px; margin-top: 16px; }
-    #lobby .hint kbd {
-      background: #eee; border: 1px solid #ccc; border-radius: 3px;
-      padding: 1px 5px; font-family: monospace; font-size: 11px;
-    }
-    .theme-toggle {
-      position: absolute; top: 16px; right: 16px; display: flex; align-items: center;
-      gap: 8px; cursor: pointer; user-select: none; font-size: 13px; color: #666;
-    }
-    .theme-toggle .track {
-      width: 40px; height: 22px; border-radius: 11px; background: #ccc;
-      position: relative; transition: background 0.2s;
-    }
-    .theme-toggle .track .thumb {
-      width: 18px; height: 18px; border-radius: 50%; background: #fff;
-      position: absolute; top: 2px; left: 2px; transition: left 0.2s;
-    }
-    .theme-toggle.on .track { background: #4CAF50; }
-    .theme-toggle.on .track .thumb { left: 20px; }
-    /* Dark lobby */
-    body.dark #lobby { background: #1a1a2e; }
-    body.dark #lobby h1 { color: #e0e0e0; }
-    body.dark #lobby p { color: #999; }
-    body.dark #lobby input {
-      background: #2a2a3e; border-color: #444; color: #e0e0e0;
-    }
-    body.dark #lobby input::placeholder { color: #777; }
-    body.dark #lobby .hint { color: #777; }
-    body.dark #lobby .hint kbd { background: #333; border-color: #555; color: #aaa; }
-    body.dark .theme-toggle { color: #999; }
-    #death {
-      position: absolute; inset: 0; display: none; flex-direction: column;
-      align-items: center; justify-content: center;
-      background: rgba(0,0,0,0.6); z-index: 10;
-    }
-    #death h2 { color: white; font-size: 40px; margin-bottom: 12px; }
-    #death p { color: white; font-size: 24px; margin-bottom: 8px; }
-    #death .sub { color: #aaa; font-size: 18px; }
-    #death button {
-      padding: 12px 40px; font-size: 18px; font-weight: bold; cursor: pointer;
-      background: #4CAF50; color: white; border: none; border-radius: 4px;
-      margin-top: 20px;
-    }
-    #death button:hover { background: #45a049; }
-    #status {
-      position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%);
-      color: #fff; font-size: 14px; background: rgba(0,0,0,0.6);
-      padding: 6px 16px; border-radius: 4px; z-index: 20;
-      display: none; text-align: center;
-    }
-    #status.error { color: #f66; }
-    /* Class picker */
-    #classPicker { display: flex; gap: 6px; margin: 4px 0 2px; flex-wrap: wrap; justify-content: center; }
-    #classPicker button {
-      width: 46px; height: 46px; font-size: 20px; cursor: pointer; line-height: 1;
-      background: #fff; border: 2px solid #ccc; border-radius: 8px; padding: 0;
-      transition: border-color 0.15s, transform 0.1s;
-    }
-    #classPicker button:hover { transform: translateY(-2px); }
-    #classPicker button.sel { border-color: #4CAF50; background: #eaf7ea; }
-    .class-desc { font-size: 13px !important; min-height: 34px; max-width: 260px; margin: 0 auto 4px; }
-    .class-desc b { color: #4CAF50; }
-    body.dark #classPicker button { background: #2a2a3e; border-color: #444; }
-    body.dark #classPicker button.sel { border-color: #4CAF50; background: #23352a; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Forest Run</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin:0; padding:0; height:100%; overflow:hidden;
+    font-family:"Comic Sans MS", "Trebuchet MS", sans-serif; background:#3fae3f; }
+  canvas { display:block; touch-action:none; }
+
+  /* ---- Lobby ---- */
+  #lobby { position:absolute; inset:0; z-index:20; display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:10px;
+    background:linear-gradient(160deg,#5fc94f,#3d9c3a); }
+  #lobby h1 { margin:0; font-size:52px; color:#fff; letter-spacing:2px;
+    text-shadow:4px 4px 0 #1f3b2c; }
+  #lobby .sub { color:#eaffe0; margin:0 0 6px; font-size:15px; text-shadow:2px 2px 0 #1f3b2c; }
+  #lobby input { width:280px; padding:11px 14px; font-size:16px; border-radius:12px;
+    border:4px solid #1f3b2c; background:#fff; font-family:inherit; text-align:center; }
+  #classGrid { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; margin:6px 0 0; }
+  #classGrid button { width:74px; height:74px; border-radius:14px; border:4px solid #1f3b2c;
+    background:#fff; cursor:pointer; font-size:26px; line-height:1; padding:4px 0;
+    display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px;
+    transition:transform .1s; font-family:inherit; }
+  #classGrid button:hover { transform:translateY(-3px); }
+  #classGrid button.sel { background:#ffe08a; border-color:#c78b1f; }
+  #classGrid button span { font-size:9px; font-weight:900; color:#1f3b2c; }
+  #classInfo { color:#fff; font-size:13px; min-height:42px; max-width:340px; text-align:center;
+    text-shadow:2px 2px 0 #1f3b2c; line-height:1.5; }
+  #playBtn { padding:14px 54px; font-size:22px; font-weight:900; cursor:pointer;
+    border-radius:14px; border:4px solid #1f3b2c; background:#ffd23f; color:#1f3b2c;
+    font-family:inherit; letter-spacing:1px; }
+  #playBtn:hover { background:#ffe08a; }
+  .hint { color:#dfffd6; font-size:12px; text-shadow:1px 1px 0 #1f3b2c; }
+
+  /* ---- Death ---- */
+  #death { position:absolute; inset:0; z-index:15; display:none; flex-direction:column;
+    align-items:center; justify-content:center; background:rgba(20,40,20,.72); }
+  #death h2 { color:#fff; font-size:44px; margin:0 0 6px; text-shadow:4px 4px 0 #1f3b2c; }
+  #death p { color:#eaffe0; font-size:18px; margin:0 0 18px; }
+  #death button { padding:12px 40px; font-size:18px; font-weight:900; cursor:pointer;
+    border-radius:12px; border:4px solid #1f3b2c; background:#ffd23f; font-family:inherit; }
+
+  #status { position:absolute; bottom:14px; left:50%; transform:translateX(-50%);
+    color:#fff; background:rgba(0,0,0,.6); padding:7px 18px; border-radius:10px;
+    font-size:14px; z-index:30; display:none; }
+  #status.error { color:#ff9a9a; }
+</style>
 </head>
 <body>
-  <canvas id="canvas"></canvas>
-  <div id="status"></div>
+<canvas id="c"></canvas>
+<div id="status"></div>
 
-  <div id="lobby">
-    <div class="theme-toggle" id="themeToggle" onclick="toggleTheme()">
-      <span>Dark</span>
-      <div class="track"><div class="thumb"></div></div>
-    </div>
-    <h1>Agar.io</h1>
-    <p>Move with mouse | Space to split | W to eject mass</p>
-    <input id="nameInput" placeholder="Your name" autocomplete="off" autofocus>
-    <input id="roomInput" placeholder="Room (default)" value="default">
-    <div id="classPicker"></div>
-    <p id="classDesc" class="class-desc"></p>
-    <button id="joinBtn">Play</button>
-    <p class="hint"><kbd>Space</kbd> split &middot; <kbd>W</kbd> eject mass &middot; <kbd>Q</kbd> ability &middot; mouse to move</p>
-  </div>
+<div id="death">
+  <h2>YOU DIED</h2>
+  <p id="deathSub"></p>
+  <button id="respawnBtn">Drop back in</button>
+</div>
 
-  <div id="death">
-    <h2>Game Over</h2>
-    <p id="deathScore">Score: 0</p>
-    <p class="sub" id="deathPeak">Peak: 0</p>
-    <button id="playAgainBtn">Play Again</button>
-  </div>
+<div id="lobby">
+  <h1>🌲 FOREST RUN</h1>
+  <p class="sub">Last one standing wins. The storm is coming.</p>
+  <input id="nameInput" placeholder="Your name" autocomplete="off" maxlength="20">
+  <input id="roomInput" value="default" maxlength="32">
+  <div id="classGrid"></div>
+  <div id="classInfo"></div>
+  <button id="playBtn">PLAY</button>
+  <p class="hint">WASD / arrows move &middot; mouse aims &middot; Space attack &middot; Q E R abilities</p>
+</div>
 
-  <script>
-    const certHashHex = "__CERT_HASH__";
-    const WT_PORT = __WT_PORT__;
-    const TICK_MS = 50;
-    const MAP_W = 5000, MAP_H = 5000;
-    const RADIUS_FACTOR = 5.0;
-    const GRID_SPACING = 40;
-    const INPUT_REDUNDANCY = 3;
-    const INTERP_DELAY_MIN = 50, INTERP_DELAY_MAX = 200;
-    const CURSOR_DISTANCE = 200;
-    const EXTRAP_MAX_MS = 150;
+<script>
+(() => {
+  "use strict";
 
-    const CELL_COLORS = [
-      "#ff1a1a","#33ff33","#3333ff","#ffff33",
-      "#ff33ff","#33ffff","#ff8800","#ff3388",
-      "#88ff33","#3388ff","#ff5533","#8833ff"
-    ];
-    const PELLET_COLORS = [
-      "#ff0000","#ff7700","#ffff00","#00ff00",
-      "#00ffff","#0077ff","#ff00ff","#ff0077"
-    ];
+  // ===== Constants shared with the server (src/sim.rs) =====
+  const TICK_MS = 50;
+  const MOVE_SPEED = 255;      // px/sec, sim::MOVE_SPEED
+  const PLAYER_R = 30;         // sim::PLAYER_R
+  const ATTACK_COOLDOWN = 0.42;
+  const STORM_R_SPEED = 13, STORM_C_SPEED = 11;  // units per tick
+  const INTERP_DELAY_MS = 100;
+  const EXTRAP_MAX_MS = 150;
 
-    // Entity type tags (must match server — viruses, leaderboard, stats moved to reliable stream)
-    const E_END = 0, E_CELL = 1, E_EJECTED = 4, E_SELF = 7, E_SELF_ABILITY = 8;
+  // Snapshot entity tags
+  const E_END = 0, E_ACTOR = 1, E_PROJ = 2, E_AREA = 3, E_SELF = 7;
+  // Actor flags
+  const AF_ALIVE = 1, AF_HURT = 2, AF_SHIELD = 4, AF_SLOW = 8,
+        AF_WHIRL = 16, AF_SWING = 32, AF_BOT = 64;
+  // Area kinds
+  const AREA_NOVA = 0, AREA_HEAL = 1, AREA_BEAM = 2;
+  // Action bits
+  const ACT_ATTACK = 1, ACT_Q = 2, ACT_E = 4, ACT_R = 8;
 
-    // --- Theme ---
-    let darkMode = localStorage.getItem("darkMode") === "true";
-    function applyTheme() {
-      document.body.classList.toggle("dark", darkMode);
-      document.getElementById("themeToggle").classList.toggle("on", darkMode);
+  // Forest palette, lifted from forest-run's MAPS[0]
+  const MAP = { g1:'#5fc94f', g2:'#68d257', border:'#2f7d2a', trunk:'#a9663b',
+                foliage:'#3fae3f', foliage2:'#58d94a', bush:'#45b83f',
+                rock:'#9aa7ad', tuft:'#49b83f' };
+  const EMO = '"Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif';
+
+  // Classes must line up with sim::Class ids
+  const CLASSES = [
+    { id:0, key:'wizard',  name:'WIZARD',  emoji:'🧙', hp:100, atk:9,
+      kit:[['🌟','Arcane Beam'],['❄️','Frost Nova'],['✨','Heal Circle']] },
+    { id:1, key:'tank',    name:'TANK',    emoji:'🛡️', hp:170, atk:6,
+      kit:[['💥','Ground Slam'],['🛡️','Guardian Dome'],['❤️','Rally']] },
+    { id:2, key:'glass',   name:'GLASS',   emoji:'💥', hp:60,  atk:14,
+      kit:[['⚔️','Blade Beam'],['⚡','Blink Strike'],['☄️','Meteor']] },
+    { id:3, key:'ranger',  name:'RANGER',  emoji:'🏹', hp:90,  atk:9,
+      kit:[['🏹','Triple Shot'],['🤸','Roll'],['🎯','Arrow Volley']] },
+    { id:4, key:'cryo',    name:'CRYO',    emoji:'❄️', hp:85,  atk:9,
+      kit:[['🧊','Ice Lance'],['❄️','Frost Nova'],['🧱','Ice Wall']] },
+    { id:5, key:'blade',   name:'BLADE',   emoji:'⚔️', hp:100, atk:11,
+      kit:[['🌀','Whirlwind'],['⚡','Lunge'],['🛡️','Parry']] },
+    { id:6, key:'engi',    name:'ENGI',    emoji:'🤖', hp:100, atk:8,
+      kit:[['🔫','Turret'],['🛡️','Overshield'],['🚀','Airstrike']] },
+    { id:7, key:'paladin', name:'PALADIN', emoji:'☀️', hp:145, atk:8,
+      kit:[['🔨','Hammer Smash'],['😇','Divine Shield'],['✨','Sanctuary']] },
+  ];
+  const PROJ_ICON = ['🔥','·','·','➤','🧊','·','🔩','·'];
+
+  // ===== Canvas =====
+  const cv = document.getElementById('c');
+  const cx = cv.getContext('2d');
+  function resize() { cv.width = innerWidth; cv.height = innerHeight; }
+  addEventListener('resize', resize); resize();
+
+  // ===== State =====
+  let transport = null, dgWriter = null, streamWriter = null;
+  let myId = null, myName = 'Player', room = 'default';
+  let selectedClass = 0;
+  let alive = false, connected = false;
+  let mapW = 7000, mapH = 7000;
+
+  let mine = null;      // {hp,maxHp,class,cdQ,cdE,cdR,atkCd,flags,lastInputSeq}
+  let predX = 0, predY = 0, errX = 0, errY = 0;
+  let camX = 0, camY = 0;
+  let aim = 0;
+
+  const actors = new Map();   // id -> {x,y,tx,ty,class,hpPct,flags,face,lastSeen}
+  let projectiles = [], areas = [];
+  const interpBuffer = [];
+  const nameCache = new Map();
+  let storm = null;
+  let killFeed = [], floats = [], aliveCount = 0, leaders = [];
+  let scenery = [];
+
+  let inputSeq = 0, lastSnapTick = 0, pendingActions = 0;
+  const inputBuffer = [];     // unconfirmed inputs for reconciliation
+  const keys = {};
+  let smoothRtt = 0, clockOffset = null;
+  const inputSendTimes = new Map();
+
+  // ===== Deterministic scenery =====
+  // The server sends a seed; every client grows the identical forest from it, so
+  // thousands of trees cost 12 bytes instead of a payload.
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      let t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  function buildScenery(seed, w, h) {
+    const rnd = mulberry32(seed >>> 0);
+    const out = [];
+    const density = Math.round((w * h) / 26000);
+    for (let i = 0; i < density; i++) {
+      const r = rnd();
+      const type = r < 0.42 ? 'tree' : r < 0.60 ? 'bush' : r < 0.74 ? 'rock'
+                 : r < 0.88 ? 'tuft' : 'flower';
+      out.push({ x: rnd() * w, y: rnd() * h, s: 0.75 + rnd() * 0.6, type });
     }
-    function toggleTheme() {
-      darkMode = !darkMode;
-      localStorage.setItem("darkMode", darkMode);
-      applyTheme();
+    out.sort((a, b) => a.y - b.y);   // painter's order
+    return out;
+  }
+
+  // ===== Drawing primitives (forest-run) =====
+  function wCircle(x, y, r, stroke) {
+    cx.beginPath(); cx.arc(x, y, r, 0, 7); cx.fill(); if (stroke) cx.stroke();
+  }
+  function wShadow(sx, sy, rw) {
+    cx.fillStyle = 'rgba(0,0,0,0.18)';
+    cx.beginPath(); cx.ellipse(sx, sy + 2, rw, rw * 0.4, 0, 0, 7); cx.fill();
+  }
+  function wRoundRect(x, y, w, h, r) {
+    cx.beginPath(); cx.moveTo(x + r, y);
+    cx.arcTo(x + w, y, x + w, y + h, r); cx.arcTo(x + w, y + h, x, y + h, r);
+    cx.arcTo(x, y + h, x, y, r); cx.arcTo(x, y, x + w, y, r); cx.closePath();
+  }
+  function drawTree(sx, sy, s) {
+    cx.lineWidth = 5 * s; cx.strokeStyle = '#1f3b2c'; wShadow(sx, sy, 34 * s);
+    cx.fillStyle = MAP.trunk;
+    cx.beginPath(); cx.rect(sx - 7 * s, sy - 46 * s, 14 * s, 46 * s); cx.fill(); cx.stroke();
+    cx.fillStyle = MAP.foliage; wCircle(sx, sy - 64 * s, 34 * s, true);
+    cx.fillStyle = MAP.foliage2;
+    wCircle(sx - 22 * s, sy - 52 * s, 22 * s, true);
+    wCircle(sx + 22 * s, sy - 52 * s, 22 * s, true);
+  }
+  function drawBush(sx, sy, s) {
+    wShadow(sx, sy, 30 * s); cx.lineWidth = 5 * s; cx.strokeStyle = '#1f3b2c';
+    cx.fillStyle = MAP.bush;
+    wCircle(sx - 16 * s, sy - 8 * s, 18 * s, true);
+    wCircle(sx + 16 * s, sy - 8 * s, 18 * s, true);
+    wCircle(sx, sy - 16 * s, 22 * s, true);
+  }
+  function drawRock(sx, sy, s) {
+    wShadow(sx, sy, 26 * s); cx.lineWidth = 5 * s; cx.strokeStyle = '#1f3b2c';
+    cx.fillStyle = MAP.rock;
+    cx.beginPath(); cx.moveTo(sx - 22 * s, sy); cx.lineTo(sx - 12 * s, sy - 20 * s);
+    cx.lineTo(sx + 10 * s, sy - 22 * s); cx.lineTo(sx + 22 * s, sy);
+    cx.closePath(); cx.fill(); cx.stroke();
+  }
+  function drawTuft(sx, sy, s) {
+    cx.strokeStyle = MAP.tuft; cx.lineWidth = 3 * s;
+    for (let i = -1; i <= 1; i++) {
+      cx.beginPath(); cx.moveTo(sx + i * 6 * s, sy);
+      cx.quadraticCurveTo(sx + i * 6 * s + 3 * s, sy - 12 * s, sx + i * 6 * s + 6 * s, sy - 14 * s);
+      cx.stroke();
     }
-    applyTheme();
+  }
+  function drawFlower(sx, sy, s) {
+    cx.strokeStyle = '#3aa655'; cx.lineWidth = 3 * s;
+    cx.beginPath(); cx.moveTo(sx, sy); cx.lineTo(sx, sy - 12 * s); cx.stroke();
+    const col = ['#ff6b9d','#ffd23f','#ff8ac0','#8ab6ff','#c77dff'];
+    cx.fillStyle = col[Math.abs(Math.round(sx + sy)) % col.length];
+    wCircle(sx, sy - 16 * s, 6 * s, false);
+    cx.fillStyle = '#fff'; wCircle(sx, sy - 16 * s, 2.5 * s, false);
+  }
 
-    // --- State ---
-    let myId = null, myName = "", sessionToken = null, currentRoom = "default";
-    let mainGeneration = 0, connectTime = 0;
-    let alive = true, peakMass = 0, lastMass = 0, deathTime = 0;
-    const SPECTATE_DURATION = 5000; // ms to spectate killer before death screen
-    let camX = MAP_W / 2, camY = MAP_H / 2, zoom = 1.0;
-    let targetCamX = camX, targetCamY = camY, targetZoom = 1.0;
-    let targetDirX = 0, targetDirY = 0;
-    let actionFlags = 0, ejectHeld = false;
-    let inputSeq = 0, lastSnapTick = 0;
-    const recentInputs = []; // [{dirX, dirY, actions}]
-    let dgWriter = null, clientTickHandle = null;
+  // Character, matching forest-run's drawChar: shadow, ground ring, emoji body,
+  // status auras, swing arc, and a name + health bar for everyone but you.
+  function drawChar(sx, sy, a, ring, ava, showBar, name) {
+    const r = PLAYER_R;
+    wShadow(sx, sy, r * 0.9);
+    cx.strokeStyle = ring; cx.lineWidth = 5;
+    cx.beginPath(); cx.ellipse(sx, sy, r * 0.9, r * 0.4, 0, 0, 7); cx.stroke();
 
-    // Pellet map (from reliable stream)
-    const pellets = new Map(); // id -> {x, y, color}
-
-    // Name cache
-    const nameCache = new Map(); // player_id -> name
-
-    // Interpolation buffer
-    const interpBuffer = [];
-    // How remote entities were positioned this frame — interpolated from the
-    // buffer vs fallen back to exponential smoothing. Surfaced in the HUD.
-    const interpStats = {interpolated: 0, smoothed: 0, bufferDepth: 0};
-    let smoothRtt = 0, lastSnapTime = 0, smoothInterval = TICK_MS, smoothJitter = 0;
-    let interpDelay = 100, clockOffset = null;
-    let lastProcessedTick = 0, packetCount = 0, lostPackets = 0;
-
-    // Leaderboard (from reliable stream)
-    let leaderboard = []; // [{id, mass}]
-
-    // Server stats (from reliable stream)
-    let serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0, clients: 0, bots: 0};
-
-    // Viruses (from reliable stream, updated every ~1s)
-    let reliableViruses = []; // [{x, y}]
-
-    // Storm safe zone (from reliable stream at 2Hz; eased locally between updates).
-    // null until the first !storm: arrives — nothing is drawn before then.
-    let storm = null; // {cx, cy, r, tcx, tcy, tr, timer}
-    // Must match the server's STORM_R_SPEED / STORM_C_SPEED / STORM_MIN_RADIUS
-    const STORM_R_SPEED = 13, STORM_C_SPEED = 11; // units per 50ms tick
-    const STORM_MIN_RADIUS = 400;
-    const NOVA_RADIUS = 420; // must match the server
-
-    // Classes — ids and costs MUST match the server's CLASS_* / ability_cost_frac().
-    // Abilities are server-authoritative and not locally predicted, so this table is
-    // display only; the server is the one that decides whether a cast happened.
-    const CLASSES = [
-      {id: 0, name: "Wizard",      emoji: "🧙", ability: "Blink",      desc: "Teleport toward the cursor",       cost: "9%"},
-      {id: 1, name: "Tank",        emoji: "🛡️", ability: "Bulwark",    desc: "Cannot be eaten for 3s",           cost: "13%"},
-      {id: 2, name: "Glass Cannon",emoji: "💥", ability: "Dash",       desc: "2.1x speed for 2s",                cost: "16%"},
-      {id: 3, name: "Cryomancer",  emoji: "❄️", ability: "Frost Nova", desc: "Slow every rival nearby for 2.5s", cost: "10%"},
-      {id: 4, name: "Ranger",      emoji: "🏹", ability: "Recall",     desc: "Yank your split cells together",   cost: "7%"}
-    ];
-    const ABILITY_COOLDOWN_TICKS = 160;
-    let selectedClass = 0;
-    // Latest ability state from the server: {classId, cd, dash, slow, invuln}
-    let selfAbility = null;
-    // Frost Nova blasts to draw: {x, y, time}
-    const novaFx = [];
-    // playerId -> classId, from the reliable stream. Lets you read an enemy's class
-    // before they cast, which is the whole point of having classes to play around.
-    const classCache = new Map();
-    function classEmoji(playerId) {
-      const c = classCache.get(playerId);
-      return c === undefined ? "" : (CLASSES[c] ? CLASSES[c].emoji : "");
+    if (a.flags & AF_SHIELD) {
+      cx.globalAlpha = 0.35; cx.fillStyle = '#ffe08a';
+      cx.beginPath(); cx.arc(sx, sy - r, r * 1.25, 0, 7); cx.fill();
+      cx.globalAlpha = 0.9; cx.strokeStyle = '#ffd23f'; cx.lineWidth = 4; cx.stroke();
+      cx.globalAlpha = 1;
     }
+    cx.font = (r * 2) + 'px ' + EMO;
+    cx.textAlign = 'center'; cx.textBaseline = 'middle'; cx.fillStyle = '#222';
+    cx.save(); cx.translate(sx, sy - r);
+    // Face left/right by mirroring, exactly as upstream does
+    if (Math.cos(a.face) < 0) cx.scale(-1, 1);
+    cx.globalAlpha = (a.flags & AF_HURT) ? 0.55 : 1;
+    cx.fillText(ava, 0, 0);
+    cx.globalAlpha = 1; cx.restore();
 
-    // Hold buffers for staggered data — persists last received data across ticks that omit it
-    let heldEjected = []; // [{x, y, radius, color}]
-
-    // Kill feed
-    const killFeed = []; // [{text, color, time}]
-    const KILL_FEED_MAX = 5, KILL_FEED_DURATION = 4000;
-
-    // Self-state from snapshot
-    let selfState = null; // {id, lastInputSeq, cellCount}
-
-    // Predicted own cells. Prediction runs in fixed server-sized steps in the
-    // render loop; px/py hold the previous step so display can interpolate.
-    let myCells = []; // [{x, y, px, py, errX, errY, mass, radius}]
-    let predictAccum = 0;
-    const MAX_PREDICT_STEPS = 5; // cap catch-up after a tab stall
-    const inputBuffer = []; // [{seq, dirX, dirY, mask}]
-    const inputSendTimes = new Map();
-
-    // Smoothed visual state for OTHER players' cells (exponential smoothing, no snapshot matching)
-    const cellVisuals = new Map(); // cellId -> {x, y, radius, color, owner, lastSeen}
-
-    // Wobble/jelly physics — smooth sinusoidal oscillation per boundary point
-    const wobblePhases = new Map();  // cellId -> Float32Array of phase offsets
-    const WOBBLE_POINTS = 30;
-    const WOBBLE_AMP = 0.06;        // max displacement as fraction of radius
-    const WOBBLE_MIN_SCREEN_R = 12;  // fall back to arc() below this
-    // Pre-allocated scratch buffers (avoid per-frame GC)
-    const _wobblePx = new Float32Array(WOBBLE_POINTS);
-    const _wobblePy = new Float32Array(WOBBLE_POINTS);
-    const SMOOTH_HALFLIFE_MS = 60; // frame-rate-independent smoothing halflife
-    let lastRenderTime = performance.now();
-
-    const canvas = document.getElementById("canvas");
-    const ctx = canvas.getContext("2d");
-
-    function resize() {
-      canvas.width = window.innerWidth;
-      canvas.height = window.innerHeight;
+    if (a.flags & AF_SLOW) {
+      cx.globalAlpha = 0.4; cx.fillStyle = '#9fe4ff';
+      cx.beginPath(); cx.arc(sx, sy - r, r * 1.05, 0, 7); cx.fill();
+      cx.globalAlpha = 0.9; cx.strokeStyle = '#4aa3ff'; cx.lineWidth = 3; cx.stroke();
+      cx.globalAlpha = 1;
     }
-    window.addEventListener("resize", resize);
-    resize();
-
-    function lerp(a, b, t) { return a + (b - a) * t; }
-    function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
-    function massToRadius(m) { return Math.sqrt(m) * RADIUS_FACTOR; }
-
-    // Move cells toward a target point (must match server logic exactly).
-    // Always called with scale=1.0 — a whole server tick. Fractional steps drift,
-    // because the server re-derives its distance damping every discrete tick.
-    function moveCellsToTarget(cells, dirX, dirY, scale) {
-      if (scale === undefined) scale = 1.0;
-      if (cells.length === 0) return;
-      let totalMass = 0, cx = 0, cy = 0;
-      for (const c of cells) { cx += c.x * c.mass; cy += c.y * c.mass; totalMass += c.mass; }
-      if (totalMass < 0.01) return;
-      cx /= totalMass; cy /= totalMass;
-      const dlen = Math.sqrt(dirX * dirX + dirY * dirY);
-      if (dlen < 0.01) return;
-      const ndx = dirX / dlen, ndy = dirY / dlen;
-      const tx = cx + ndx * CURSOR_DISTANCE, ty = cy + ndy * CURSOR_DISTANCE;
-      for (const c of cells) {
-        const dx = tx - c.x, dy = ty - c.y;
-        const dist = Math.sqrt(dx * dx + dy * dy);
-        if (dist > 1) {
-          const maxSpd = 6.6 * Math.pow(c.mass, -0.15);
-          const spd = maxSpd * Math.min(dist / CURSOR_DISTANCE, 1.0) * scale;
-          c.x = clamp(c.x + (dx / dist) * spd, c.radius, MAP_W - c.radius);
-          c.y = clamp(c.y + (dy / dist) * spd, c.radius, MAP_H - c.radius);
-        }
+    if (a.flags & AF_WHIRL) {
+      const R = 105, ccy = sy - r;
+      cx.globalAlpha = 0.16; cx.strokeStyle = '#eaffe0'; cx.lineWidth = 8;
+      cx.beginPath(); cx.arc(sx, ccy, R, 0, 7); cx.stroke(); cx.globalAlpha = 1;
+      cx.font = '30px ' + EMO;
+      const spin = performance.now() / 260;
+      for (let i = 0; i < 4; i++) {
+        const ang = spin + i / 4 * Math.PI * 2;
+        cx.save(); cx.translate(sx + Math.cos(ang) * R, ccy + Math.sin(ang) * R);
+        cx.rotate(ang + Math.PI / 2); cx.fillText('🗡️', 0, 0); cx.restore();
       }
     }
-
-    // One fixed step of the local simulation, used by BOTH live prediction and
-    // reconciliation replay so the two can never drift apart. mask carries the
-    // action bits for the step being replayed.
-    //
-    // Agar's two actions are deliberately not predicted locally: split creates
-    // cells whose ids are assigned by the server, and ejected mass is a
-    // server-owned entity — both resolve on the next snapshot, and neither is
-    // latency-sensitive enough to be worth mispredicting. A game with
-    // instantaneous local actions (dash, ability, fire) hooks them in here, and
-    // gets them replayed for free.
-    function applyInputStep(cells, dirX, dirY, mask) {
-      moveCellsToTarget(cells, dirX, dirY);
+    if (a.flags & AF_SWING) {
+      cx.strokeStyle = 'rgba(255,255,255,.9)'; cx.lineWidth = 6;
+      const ccx = sx + Math.cos(a.face) * r, ccy = (sy - r) + Math.sin(a.face) * r;
+      cx.beginPath(); cx.arc(ccx, ccy, r * 1.15, a.face - 0.6, a.face + 0.6); cx.stroke();
     }
-
-    function darkenColor(hex, factor) {
-      const r = parseInt(hex.slice(1,3), 16);
-      const g = parseInt(hex.slice(3,5), 16);
-      const b = parseInt(hex.slice(5,7), 16);
-      return `rgb(${(r*factor)|0},${(g*factor)|0},${(b*factor)|0})`;
-    }
-
-    // Wobble/jelly boundary — smooth sinusoidal oscillation (no per-frame random noise)
-    function getWobblePhases(id) {
-      let phases = wobblePhases.get(id);
-      if (!phases) {
-        // Each point gets 3 layered sine waves with random phase/freq
-        phases = new Float32Array(WOBBLE_POINTS * 3); // [phase0, freq0, amp0, ...]
-        for (let i = 0; i < WOBBLE_POINTS; i++) {
-          const base = i * 3;
-          phases[base]     = Math.random() * Math.PI * 2;         // phase
-          phases[base + 1] = 1.5 + Math.random() * 2.0;          // freq (1.5–3.5 Hz)
-          phases[base + 2] = 0.4 + Math.random() * 0.6;          // relative amplitude (0.4–1.0)
-        }
-        wobblePhases.set(id, phases);
+    if (showBar) {
+      const bw = 76, bx = sx - bw / 2, by = sy - r * 2 - 24;
+      cx.fillStyle = '#2a3d33'; wRoundRect(bx - 2, by - 2, bw + 4, 12, 5); cx.fill();
+      cx.fillStyle = '#ff6b6b';
+      wRoundRect(bx, by, Math.max(0, bw * a.hpPct), 8, 3); cx.fill();
+      if (name) {
+        cx.font = '900 14px "Comic Sans MS",sans-serif';
+        cx.textAlign = 'center'; cx.textBaseline = 'alphabetic';
+        cx.lineWidth = 3; cx.strokeStyle = '#1f3b2c'; cx.fillStyle = '#fff';
+        cx.strokeText(name, sx, by - 8); cx.fillText(name, sx, by - 8);
       }
-      return phases;
     }
+  }
 
-    function drawWobbleCell(ctx, x, y, radius, id, time) {
-      const phases = getWobblePhases(id);
-      const amp = radius * WOBBLE_AMP;
-      const step = (Math.PI * 2) / WOBBLE_POINTS;
-      ctx.beginPath();
-      for (let i = 0; i < WOBBLE_POINTS; i++) {
-        const base = i * 3;
-        const offset = amp * phases[base + 2] * Math.sin(time * phases[base + 1] + phases[base]);
-        const a = step * i;
-        const r = radius + offset;
-        _wobblePx[i] = x + Math.cos(a) * r;
-        _wobblePy[i] = y + Math.sin(a) * r;
-      }
-      // Smooth closed curve using quadratic bezier through midpoints
-      const mx0 = (_wobblePx[WOBBLE_POINTS - 1] + _wobblePx[0]) * 0.5;
-      const my0 = (_wobblePy[WOBBLE_POINTS - 1] + _wobblePy[0]) * 0.5;
-      ctx.moveTo(mx0, my0);
-      for (let i = 0; i < WOBBLE_POINTS; i++) {
-        const next = (i + 1) % WOBBLE_POINTS;
-        const mx = (_wobblePx[i] + _wobblePx[next]) * 0.5;
-        const my = (_wobblePy[i] + _wobblePy[next]) * 0.5;
-        ctx.quadraticCurveTo(_wobblePx[i], _wobblePy[i], mx, my);
-      }
-      ctx.closePath();
+  // ===== Networking =====
+  function showStatus(t, err) {
+    const el = document.getElementById('status');
+    el.textContent = t; el.style.display = 'block';
+    el.className = err ? 'error' : '';
+  }
+  function hideStatus() { document.getElementById('status').style.display = 'none'; }
+
+  function hexToBytes(h) {
+    const out = new Uint8Array(h.length / 2);
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(h.substr(i * 2, 2), 16);
+    return out;
+  }
+
+  async function connect() {
+    if (typeof WebTransport === 'undefined') {
+      showStatus('WebTransport not supported — use Chrome, Edge, or Safari 26.4+', true);
+      return;
     }
-
-    function hexToBytes(hex) {
-      const b = new Uint8Array(hex.length / 2);
-      for (let i = 0; i < hex.length; i += 2) b[i/2] = parseInt(hex.substr(i,2),16);
-      return b;
-    }
-
-    // --- Input ---
-    canvas.addEventListener("mousemove", (e) => {
-      const mx = e.clientX - canvas.width / 2;
-      const my = e.clientY - canvas.height / 2;
-      // Direction in game-world units
-      const dx = mx / zoom;
-      const dy = my / zoom;
-      const len = Math.sqrt(dx * dx + dy * dy);
-      if (len > 5) { // deadzone
-        targetDirX = dx / len;
-        targetDirY = dy / len;
-      }
+    const port = "__WT_PORT__";
+    const url = `https://${location.hostname}:${port}/`;
+    transport = new WebTransport(url, {
+      serverCertificateHashes: [{ algorithm: 'sha-256', value: hexToBytes("__CERT_HASH__") }]
     });
+    await transport.ready;
+    connected = true;
 
-    document.addEventListener("keydown", (e) => {
-      if (e.target.tagName === "INPUT") return;
-      if (e.key === " ") { actionFlags |= 1; e.preventDefault(); }
-      if (e.key.toLowerCase() === "w") { ejectHeld = true; e.preventDefault(); }
-      if (e.key.toLowerCase() === "q") { actionFlags |= 4; e.preventDefault(); } // class ability
-    });
-    document.addEventListener("keyup", (e) => {
-      if (e.key.toLowerCase() === "w") ejectHeld = false;
-    });
+    const stream = await transport.createBidirectionalStream();
+    streamWriter = stream.writable.getWriter();
+    const reader = stream.readable.getReader();
+    await streamWriter.write(new TextEncoder().encode(`!room:${room}:${myName}\n`));
+    await streamWriter.write(new TextEncoder().encode(`!class:${selectedClass}\n`));
 
-    // --- Touch input ---
-    const isTouchDevice = 'ontouchstart' in window;
-    const TOUCH_BTN_R = 40, TOUCH_BTN_MARGIN = 30;
-    let splitBtnPos = null, ejectBtnPos = null, abilityBtnPos = null;
+    dgWriter = transport.datagrams.writable.getWriter();
+    readDatagrams();
+    readStream(reader);
+    startInputLoop();
+  }
 
-    function updateTouchBtnPositions() {
-      splitBtnPos = { x: TOUCH_BTN_MARGIN + TOUCH_BTN_R, y: canvas.height - TOUCH_BTN_MARGIN - TOUCH_BTN_R };
-      ejectBtnPos = { x: canvas.width - TOUCH_BTN_MARGIN - TOUCH_BTN_R, y: canvas.height - TOUCH_BTN_MARGIN - TOUCH_BTN_R };
-      // Ability sits above split. The ability HUD badge doubles as its face, so
-      // drawTouchButtons deliberately doesn't draw a circle here.
-      abilityBtnPos = { x: splitBtnPos.x, y: splitBtnPos.y - TOUCH_BTN_R * 2 - 18 };
+  async function readDatagrams() {
+    const reader = transport.datagrams.readable.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      try { onSnapshot(value); } catch (e) { console.error('snapshot', e); }
     }
+  }
 
-    function hitButton(tx, ty, btn) {
-      const dx = tx - btn.x, dy = ty - btn.y;
-      return dx * dx + dy * dy < (TOUCH_BTN_R + 10) * (TOUCH_BTN_R + 10);
+  async function readStream(reader) {
+    const dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        if (line) onMessage(line);
+      }
     }
+  }
 
-    canvas.addEventListener("click", (e) => {
-      // Debug dashboard link in HUD
-      const hx = 10, hy = canvas.height - 146;
-      if (e.clientX >= hx && e.clientX <= hx + 190 && e.clientY >= hy + 108 && e.clientY <= hy + 126) {
-        window.open("/debug", "_blank");
-      }
-    });
+  function onMessage(line) {
+    if (line.startsWith('!id:')) {
+      myId = parseInt(line.slice(4).split(':')[0], 10);
+      alive = true; hideStatus();
+    } else if (line.startsWith('!name:')) {
+      const p = line.slice(6).split(':');
+      nameCache.set(parseInt(p[0], 10), p.slice(1).join(':'));
+    } else if (line.startsWith('!scenery:')) {
+      const p = line.slice(9).split(':').map(Number);
+      mapW = p[1]; mapH = p[2];
+      scenery = buildScenery(p[0], mapW, mapH);
+    } else if (line.startsWith('!storm:')) {
+      const p = line.slice(7).split(':').map(Number);
+      storm = { cx:p[0], cy:p[1], r:p[2], tcx:p[3], tcy:p[4], tr:p[5], timer:p[6] };
+    } else if (line.startsWith('!dmg:')) {
+      const p = line.slice(5).split(':').map(Number);
+      floats.push({ x:p[3], y:p[4], val:p[1], crit:p[2] === 1, t:performance.now() });
+      if (floats.length > 40) floats.shift();
+    } else if (line.startsWith('!event:kill:')) {
+      const p = line.slice(12).split(':');
+      pushFeed(`${p[0]} eliminated ${p[1]}`, p.includes(myName) ? '#ffd23f' : '#fff');
+    } else if (line.startsWith('!event:storm_kill:')) {
+      pushFeed(`${line.slice(18)} was lost to the storm`, '#c78bff');
+    } else if (line === '!event:storm') {
+      pushFeed('🌀 The storm closes in!', '#c78bff');
+    } else if (line === '!event:storm_reset') {
+      pushFeed('🌤️ The storm clears', '#8ecbff');
+    } else if (line.startsWith('!event:leave:')) {
+      pushFeed(`${line.slice(13)} left`, '#9db');
+    } else if (line.startsWith('!dead:')) {
+      if (parseInt(line.slice(6), 10) === myId) onDeath();
+    } else if (line.startsWith('!alive:')) {
+      aliveCount = parseInt(line.slice(7), 10) || 0;
+    } else if (line.startsWith('!leaders:')) {
+      leaders = line.slice(9).split(';').filter(Boolean).map(e => {
+        const [id, al, hp] = e.split(':').map(Number);
+        return { id, alive: al === 1, hp };
+      });
+    }
+  }
 
-    canvas.addEventListener("touchstart", (e) => {
-      e.preventDefault();
-      updateTouchBtnPositions();
-      for (const touch of e.changedTouches) {
-        if (splitBtnPos && hitButton(touch.clientX, touch.clientY, splitBtnPos)) {
-          actionFlags |= 1;
-        } else if (abilityBtnPos && hitButton(touch.clientX, touch.clientY, abilityBtnPos)) {
-          actionFlags |= 4;
-        } else if (ejectBtnPos && hitButton(touch.clientX, touch.clientY, ejectBtnPos)) {
-          ejectHeld = true;
-        }
-      }
-    }, { passive: false });
+  function pushFeed(text, color) {
+    killFeed.push({ text, color, t: performance.now() });
+    if (killFeed.length > 6) killFeed.shift();
+  }
 
-    canvas.addEventListener("touchmove", (e) => {
-      e.preventDefault();
-      // Use first non-button touch for movement direction
-      for (const touch of e.touches) {
-        if (splitBtnPos && hitButton(touch.clientX, touch.clientY, splitBtnPos)) continue;
-        if (abilityBtnPos && hitButton(touch.clientX, touch.clientY, abilityBtnPos)) continue;
-        if (ejectBtnPos && hitButton(touch.clientX, touch.clientY, ejectBtnPos)) continue;
-        const mx = touch.clientX - canvas.width / 2;
-        const my = touch.clientY - canvas.height / 2;
-        const dx = mx / zoom;
-        const dy = my / zoom;
-        const len = Math.sqrt(dx * dx + dy * dy);
-        if (len > 30) { // larger deadzone for touch
-          targetDirX = dx / len;
-          targetDirY = dy / len;
-        }
-        break; // only use first movement touch
-      }
-    }, { passive: false });
+  function onDeath() {
+    if (!alive) return;
+    alive = false;
+    document.getElementById('death').style.display = 'flex';
+    document.getElementById('deathSub').textContent =
+      `${aliveCount} still standing`;
+  }
 
-    canvas.addEventListener("touchend", (e) => {
-      e.preventDefault();
-      // Release eject if eject button was lifted
-      let ejectStillHeld = false;
-      for (const touch of e.touches) {
-        if (ejectBtnPos && hitButton(touch.clientX, touch.clientY, ejectBtnPos)) {
-          ejectStillHeld = true;
-        }
-      }
-      if (!ejectStillHeld) ejectHeld = false;
-    }, { passive: false });
+  // ===== Snapshot parsing =====
+  function onSnapshot(raw) {
+    const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+    let o = 0;
+    const tick = v.getUint32(o, true); o += 4;
+    const scx = v.getFloat32(o, true); o += 4;
+    const scy = v.getFloat32(o, true); o += 4;
 
-    canvas.addEventListener("touchcancel", (e) => {
-      ejectHeld = false;
-    });
+    let sSelf = null;
+    const sActors = [], sProj = [], sAreas = [];
 
-    // 20Hz input sender
-    function startClientTick() {
-      clientTickHandle = setInterval(() => {
-        if (!dgWriter || myId === null) return;
-        inputSeq++;
-        const actions = (actionFlags & 5) | (ejectHeld ? 2 : 0);
-        actionFlags &= ~5; // clear edge-triggered split + ability
+    while (o < raw.byteLength) {
+      const type = v.getUint8(o); o += 1;
+      if (type === E_END) break;
+      const count = v.getUint16(o, true); o += 2;
+      const per = v.getUint8(o); o += 1;
 
-        const dirX = Math.round(clamp(targetDirX * 127, -127, 127));
-        const dirY = Math.round(clamp(targetDirY * 127, -127, 127));
-
-        recentInputs.push({dirX, dirY, actions});
-        while (recentInputs.length > INPUT_REDUNDANCY) recentInputs.shift();
-        const count = recentInputs.length;
-
-        const data = new Uint8Array(9 + count * 3);
-        const view = new DataView(data.buffer);
-        view.setUint32(0, inputSeq, true);
-        data[4] = count;
-        view.setUint32(5, lastSnapTick, true);
+      if (type === E_SELF) {
+        const id = v.getUint16(o, true);
+        sSelf = {
+          id,
+          lastInputSeq: v.getUint32(o + 2, true),
+          hp: v.getUint16(o + 6, true),
+          maxHp: v.getUint16(o + 8, true),
+          class: v.getUint8(o + 10),
+          cd: [v.getUint8(o + 11) / 255, v.getUint8(o + 12) / 255, v.getUint8(o + 13) / 255],
+          atkCd: v.getUint8(o + 14) / 255,
+          flags: v.getUint8(o + 15),
+        };
+        o += count * per;
+      } else if (type === E_ACTOR) {
         for (let i = 0; i < count; i++) {
-          const inp = recentInputs[i];
-          data[9 + i * 3] = inp.dirX & 0xFF;
-          data[9 + i * 3 + 1] = inp.dirY & 0xFF;
-          data[9 + i * 3 + 2] = inp.actions;
+          const b = o + i * per;
+          sActors.push({
+            id: v.getUint16(b, true),
+            x: scx + v.getInt16(b + 2, true) / 4,
+            y: scy + v.getInt16(b + 4, true) / 4,
+            class: v.getUint8(b + 6),
+            hpPct: v.getUint8(b + 7) / 255,
+            flags: v.getUint8(b + 8),
+            face: v.getUint8(b + 9) / 255 * Math.PI * 2,
+          });
         }
-        dgWriter.write(data).catch(() => {});
-
-        inputBuffer.push({seq: inputSeq, dirX: targetDirX, dirY: targetDirY, mask: actions});
-        inputSendTimes.set(inputSeq, performance.now());
-
-        // Prediction runs in render(), in fixed TICK_MS steps — not here
-
-        while (inputBuffer.length > 200) inputBuffer.shift();
-        for (const [s] of inputSendTimes) { if (s < inputSeq - 200) inputSendTimes.delete(s); }
-      }, TICK_MS);
+        o += count * per;
+      } else if (type === E_PROJ) {
+        for (let i = 0; i < count; i++) {
+          const b = o + i * per;
+          sProj.push({
+            x: scx + v.getInt16(b, true) / 4,
+            y: scy + v.getInt16(b + 2, true) / 4,
+            kind: v.getUint8(b + 4),
+            face: v.getUint8(b + 5) / 255 * Math.PI * 2,
+          });
+        }
+        o += count * per;
+      } else if (type === E_AREA) {
+        for (let i = 0; i < count; i++) {
+          const b = o + i * per;
+          sAreas.push({
+            x: scx + v.getInt16(b, true) / 4,
+            y: scy + v.getInt16(b + 2, true) / 4,
+            r: v.getUint16(b + 4, true),
+            kind: v.getUint8(b + 6),
+            life: v.getUint8(b + 7) / 255,
+          });
+        }
+        o += count * per;
+      } else {
+        o += count * per; // unknown section — skip
+      }
     }
 
-    // --- Snapshot parser (quantized positions, reduced entity set) ---
-    function parseSnapshot(raw) {
-      const view = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-      let off = 0;
-      const tick = view.getUint32(off, true); off += 4;
-      const sCamX = view.getFloat32(off, true); off += 4;
-      const sCamY = view.getFloat32(off, true); off += 4;
-      const sZoom = view.getFloat32(off, true); off += 4;
+    if (tick <= lastSnapTick) return;
+    lastSnapTick = tick;
+    hideStatus();
 
-      const cells = [];
-      let ejected = null; // null = section absent (odd tick), [] = present but empty
-      let self_state = null;
-      let self_ability = null;
+    projectiles = sProj;
+    areas = sAreas;
 
-      while (off < raw.byteLength) {
-        const etype = view.getUint8(off); off += 1;
-        if (etype === E_END) break;
-        const count = view.getUint16(off, true); off += 2;
-        const perEntity = view.getUint8(off); off += 1;
-
-        if (etype === E_CELL) {
-          // 10 bytes: [u16 owner, u16 cell_id, i16 dx, i16 dy, u8 radius_q, u8 color]
-          for (let i = 0; i < count; i++) {
-            const owner = view.getUint16(off, true); off += 2;
-            const cellId = view.getUint16(off, true); off += 2;
-            const dx = view.getInt16(off, true); off += 2;
-            const dy = view.getInt16(off, true); off += 2;
-            const radius = view.getUint8(off); off += 1;
-            const color = view.getUint8(off); off += 1;
-            cells.push({owner, cellId, x: sCamX + dx / 4, y: sCamY + dy / 4, radius, color});
-          }
-        } else if (etype === E_EJECTED) {
-          // Section present — even empty means "server says there's nothing here"
-          ejected = [];
-          // 6 bytes: [i16 dx, i16 dy, u8 radius_q, u8 color]
-          for (let i = 0; i < count; i++) {
-            const dx = view.getInt16(off, true); off += 2;
-            const dy = view.getInt16(off, true); off += 2;
-            const radius = view.getUint8(off); off += 1;
-            const color = view.getUint8(off); off += 1;
-            ejected.push({x: sCamX + dx / 4, y: sCamY + dy / 4, radius, color});
-          }
-        } else if (etype === E_SELF) {
-          const pid = view.getUint16(off, true); off += 2;
-          const lastInputSeq = view.getUint32(off, true); off += 4;
-          const cellCount = view.getUint16(off, true); off += 2;
-          self_state = {id: pid, lastInputSeq, cellCount};
-        } else if (etype === E_SELF_ABILITY) {
-          // 6 bytes: [u8 class_id, u16 ability_cd, u8 dash, u8 slow, u8 invuln]
-          const classId = view.getUint8(off); off += 1;
-          const cd = view.getUint16(off, true); off += 2;
-          const dash = view.getUint8(off); off += 1;
-          const slow = view.getUint8(off); off += 1;
-          const invuln = view.getUint8(off); off += 1;
-          self_ability = {classId, cd, dash, slow, invuln};
-        } else {
-          off += count * perEntity; // skip unknown
+    // RTT from the input the server just confirmed
+    if (sSelf) {
+      const sent = inputSendTimes.get(sSelf.lastInputSeq);
+      if (sent) {
+        const rtt = performance.now() - sent;
+        smoothRtt = smoothRtt ? smoothRtt * 0.9 + rtt * 0.1 : rtt;
+        for (const k of inputSendTimes.keys()) {
+          if (k <= sSelf.lastInputSeq) inputSendTimes.delete(k);
         }
       }
-      return {tick, camX: sCamX, camY: sCamY, zoom: sZoom, cells, ejected, self_state, self_ability};
+      mine = sSelf;
+      if ((sSelf.flags & AF_ALIVE) === 0 && alive) onDeath();
+      if ((sSelf.flags & AF_ALIVE) !== 0 && !alive) {
+        alive = true;
+        document.getElementById('death').style.display = 'none';
+      }
+      reconcile(sActors, sSelf);
     }
 
-    let _snapCount = 0, _lastDeathSnapLog = 0;
-    function onSnapshot(raw) {
-      const snap = parseSnapshot(raw);
-      const now = performance.now();
-      _snapCount++;
-      // Log EVERY snapshot arrival when dead (before any filtering)
-      if (!alive && now - _lastDeathSnapLog > 1000) {
-        console.log(`[DG-ALIVE?] snap arrived: alive=${alive} tick=${snap.tick} lastProcessed=${lastProcessedTick} rawLen=${raw.byteLength} cells=${snap.cells.length}`);
-        _lastDeathSnapLog = now;
+    // Remote actors go into the interpolation buffer, timestamped in server time so
+    // every one of them renders at the same instant rather than each chasing latest.
+    const now = performance.now();
+    const measured = now - smoothRtt / 2 - tick * TICK_MS;
+    clockOffset = clockOffset === null ? measured : clockOffset * 0.98 + measured * 0.02;
+    interpBuffer.push({ time: clockOffset + tick * TICK_MS, actors: sActors });
+    while (interpBuffer.length > 30) interpBuffer.shift();
+  }
+
+  // Rewind to the server's position, then replay every input it hasn't confirmed.
+  function reconcile(sActors, s) {
+    const mine = sActors.find(a => a.id === myId);
+    if (!mine) return;
+    const beforeX = predX, beforeY = predY;
+    predX = mine.x; predY = mine.y;
+    while (inputBuffer.length && inputBuffer[0].seq <= s.lastInputSeq) inputBuffer.shift();
+    for (const inp of inputBuffer) stepMove(inp.dx, inp.dy);
+    // Absorb the correction as a decaying offset so it blends in over a few frames
+    // instead of snapping.
+    errX += beforeX - predX;
+    errY += beforeY - predY;
+  }
+
+  // One fixed server tick of local movement. Must match sim::tick_movement exactly.
+  function stepMove(dx, dy) {
+    const len = Math.hypot(dx, dy);
+    if (len <= 0.01) return;
+    const sp = MOVE_SPEED * (TICK_MS / 1000);
+    predX += dx / len * sp;
+    predY += dy / len * sp;
+    predX = Math.max(PLAYER_R, Math.min(mapW - PLAYER_R, predX));
+    predY = Math.max(PLAYER_R, Math.min(mapH - PLAYER_R, predY));
+  }
+
+  // ===== Input =====
+  addEventListener('keydown', e => {
+    if (e.target.tagName === 'INPUT') return;
+    keys[e.key.toLowerCase()] = true;
+    if (e.key === ' ') { pendingActions |= ACT_ATTACK; e.preventDefault(); }
+    if (e.key.toLowerCase() === 'q') { pendingActions |= ACT_Q; e.preventDefault(); }
+    if (e.key.toLowerCase() === 'e') { pendingActions |= ACT_E; e.preventDefault(); }
+    if (e.key.toLowerCase() === 'r') { pendingActions |= ACT_R; e.preventDefault(); }
+  });
+  addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+  cv.addEventListener('mousemove', e => {
+    aim = Math.atan2(e.clientY - cv.height / 2, e.clientX - cv.width / 2);
+  });
+  cv.addEventListener('mousedown', e => {
+    if (e.button === 0) pendingActions |= ACT_ATTACK;
+  });
+
+  // Touch: left half is a virtual stick, right half aims and attacks.
+  let stick = null;
+  cv.addEventListener('touchstart', e => {
+    for (const t of e.changedTouches) {
+      if (t.clientX < cv.width / 2 && !stick) stick = { id:t.identifier, ox:t.clientX, oy:t.clientY, dx:0, dy:0 };
+      else { aim = Math.atan2(t.clientY - cv.height / 2, t.clientX - cv.width / 2); pendingActions |= ACT_ATTACK; }
+    }
+    e.preventDefault();
+  }, { passive:false });
+  cv.addEventListener('touchmove', e => {
+    for (const t of e.changedTouches) {
+      if (stick && t.identifier === stick.id) {
+        stick.dx = t.clientX - stick.ox; stick.dy = t.clientY - stick.oy;
       }
+    }
+    e.preventDefault();
+  }, { passive:false });
+  cv.addEventListener('touchend', e => {
+    for (const t of e.changedTouches) if (stick && t.identifier === stick.id) stick = null;
+    e.preventDefault();
+  }, { passive:false });
 
-      if (snap.tick <= lastProcessedTick) return;
-      hideStatus();
+  function moveVector() {
+    let mx = 0, my = 0;
+    if (keys['w'] || keys['arrowup']) my--;
+    if (keys['s'] || keys['arrowdown']) my++;
+    if (keys['a'] || keys['arrowleft']) mx--;
+    if (keys['d'] || keys['arrowright']) mx++;
+    if (stick) {
+      const l = Math.hypot(stick.dx, stick.dy);
+      if (l > 14) { mx = stick.dx / l; my = stick.dy / l; }
+    }
+    return { x: mx, y: my };
+  }
 
-      // Update hold buffers for staggered data (null = section absent, [] = present but empty)
-      if (snap.ejected !== null) heldEjected = snap.ejected;
-      if (snap.self_ability) selfAbility = snap.self_ability;
+  // 20 Hz input, with the last few entries repeated so one lost datagram can't
+  // swallow an edge-triggered attack or cast.
+  function startInputLoop() {
+    setInterval(() => {
+      if (!dgWriter || myId === null) return;
+      inputSeq++;
+      const mv = moveVector();
+      const actions = pendingActions;
+      pendingActions = 0;
 
-      // Update visual targets for other players' cells
-      const seenCells = new Set();
-      for (const c of snap.cells) {
-        if (c.owner === myId) continue;
-        seenCells.add(c.cellId);
-        let vis = cellVisuals.get(c.cellId);
-        if (!vis) {
-          // New cell — snap to position immediately
-          cellVisuals.set(c.cellId, {x: c.x, y: c.y, radius: c.radius, color: c.color, owner: c.owner, lastSeen: now});
-        } else {
-          // Existing cell — update target (smoothing happens in render loop)
-          vis.tx = c.x; vis.ty = c.y; vis.tr = c.radius;
-          vis.color = c.color; vis.owner = c.owner; vis.lastSeen = now;
-        }
+      inputBuffer.push({ seq: inputSeq, dx: mv.x, dy: mv.y, aim, actions });
+      while (inputBuffer.length > 10) inputBuffer.shift();
+      inputSendTimes.set(inputSeq, performance.now());
+
+      if (alive) stepMove(mv.x, mv.y);
+
+      const n = Math.min(inputBuffer.length, 3);
+      const buf = new ArrayBuffer(9 + n * 4);
+      const v = new DataView(buf);
+      v.setUint32(0, inputSeq, true);
+      v.setUint8(4, n);
+      v.setUint32(5, lastSnapTick, true);
+      for (let i = 0; i < n; i++) {
+        const e = inputBuffer[inputBuffer.length - n + i];
+        const b = 9 + i * 4;
+        v.setInt8(b, Math.round(Math.max(-1, Math.min(1, e.dx)) * 127));
+        v.setInt8(b + 1, Math.round(Math.max(-1, Math.min(1, e.dy)) * 127));
+        v.setUint8(b + 2, Math.round(((e.aim % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2)) / (Math.PI * 2) * 255));
+        v.setUint8(b + 3, e.actions);
       }
-      // Remove cells not seen for 500ms (dead/merged/out of viewport)
-      for (const [id, vis] of cellVisuals) {
-        if (now - vis.lastSeen > 500) {
-          cellVisuals.delete(id);
-          wobblePhases.delete(id);
-        }
+      dgWriter.write(new Uint8Array(buf)).catch(() => {});
+    }, TICK_MS);
+  }
+
+  // ===== Interpolation =====
+  function interpState(now) {
+    const target = now - INTERP_DELAY_MS;
+    for (let i = interpBuffer.length - 2; i >= 0; i--) {
+      if (interpBuffer[i].time <= target && interpBuffer[i + 1].time > target) {
+        const a = interpBuffer[i], b = interpBuffer[i + 1];
+        return { a, b, t: (target - a.time) / (b.time - a.time) };
       }
-
-      // Periodic snapshot heartbeat (every 100 snapshots)
-      if (_snapCount % 100 === 0) {
-        console.log(`[SNAP] #${_snapCount} tick=${snap.tick} alive=${alive} myId=${myId} cells=${snap.cells.length} selfState=${snap.self_state ? `cc=${snap.self_state.cellCount}` : 'null'}`);
+    }
+    if (interpBuffer.length >= 2) {
+      const a = interpBuffer[interpBuffer.length - 2], b = interpBuffer[interpBuffer.length - 1];
+      const dt = b.time - a.time;
+      if (dt > 0) {
+        // Extrapolate briefly when snapshots dry up, rather than freezing then jumping.
+        return { a, b, t: Math.min((target - a.time) / dt, 1 + EXTRAP_MAX_MS / dt) };
       }
+    }
+    return null;
+  }
 
-      // Track packet loss from tick gaps
-      if (lastProcessedTick > 0 && snap.tick > lastProcessedTick + 1) {
-        lostPackets += snap.tick - lastProcessedTick - 1;
-      }
-      packetCount++;
-      lastProcessedTick = snap.tick;
-      lastSnapTick = snap.tick;
+  // ===== Storm =====
+  function stepStorm(dt) {
+    if (!storm) return;
+    const steps = dt / TICK_MS;
+    const ease = (c, t, per) => {
+      const d = t - c;
+      return c + Math.sign(d) * Math.min(Math.abs(d), per * steps);
+    };
+    storm.r = ease(storm.r, storm.tr, STORM_R_SPEED);
+    storm.cx = ease(storm.cx, storm.tcx, STORM_C_SPEED);
+    storm.cy = ease(storm.cy, storm.tcy, STORM_C_SPEED);
+    storm.timer = Math.max(0, storm.timer - steps);
+  }
+  function inStorm(x, y) {
+    if (!storm) return false;
+    return Math.hypot(x - storm.cx, y - storm.cy) > storm.r;
+  }
 
-      // Update camera targets from server
-      targetCamX = snap.camX;
-      targetCamY = snap.camY;
-      targetZoom = snap.zoom;
+  // ===== Render =====
+  let lastFrame = performance.now();
+  function frame() {
+    const now = performance.now();
+    const dt = Math.min(now - lastFrame, 100);
+    lastFrame = now;
+    stepStorm(dt);
 
-      // Self-state reconciliation (skip until we know our ID)
-      if (snap.self_state && myId !== null) {
-        selfState = snap.self_state;
-        const serverCells = snap.cells.filter(c => c.owner === myId);
-        // Log state transitions and gaps
-        if (serverCells.length === 0 && snap.self_state.cellCount > 0) {
-          console.warn(`[SNAP] GAP: serverCells=0 but cellCount=${snap.self_state.cellCount} myId=${myId} tick=${snap.tick} totalCells=${snap.cells.length}`);
-        }
-        if (serverCells.length > 0) {
-          alive = true;
-          deathTime = 0;
+    // Error decay: 100ms halflife
+    const decay = Math.pow(0.5, dt / 100);
+    errX *= decay; errY *= decay;
+    if (Math.abs(errX) < 0.05) errX = 0;
+    if (Math.abs(errY) < 0.05) errY = 0;
 
-          // Save old predicted positions for error decay
-          const oldPos = new Map();
-          for (const c of myCells) {
-            oldPos.set(c.cellId, { x: c.x, y: c.y, errX: c.errX || 0, errY: c.errY || 0 });
-          }
+    const dispX = predX + errX, dispY = predY + errY;
+    camX += (dispX - camX) * (1 - Math.pow(0.5, dt / 60));
+    camY += (dispY - camY) * (1 - Math.pow(0.5, dt / 60));
 
-          // Rebuild from server state
-          myCells = serverCells.map(c => ({
-            x: c.x, y: c.y, px: c.x, py: c.y, errX: 0, errY: 0,
-            mass: c.radius * c.radius / (RADIUS_FACTOR * RADIUS_FACTOR),
-            radius: c.radius, color: c.color, cellId: c.cellId
-          }));
+    const ox = cv.width / 2 - camX, oy = cv.height / 2 - camY;
 
-          // Replay unconfirmed inputs through the same step function live
-          // prediction uses — including their action bits, which were
-          // previously dropped.
-          const confirmed = snap.self_state.lastInputSeq;
-          while (inputBuffer.length && inputBuffer[0].seq <= confirmed) inputBuffer.shift();
-          for (const inp of inputBuffer) {
-            for (const c of myCells) { c.px = c.x; c.py = c.y; }
-            applyInputStep(myCells, inp.dirX, inp.dirY, inp.mask);
-          }
-          // Replay consumed whole ticks — start the next frame's interpolation clean.
-          predictAccum = 0;
+    // Ground
+    cx.fillStyle = MAP.g1;
+    cx.fillRect(0, 0, cv.width, cv.height);
+    // Subtle grass banding so movement reads even on empty ground
+    cx.fillStyle = MAP.g2;
+    const band = 120;
+    for (let y = Math.floor((camY - cv.height / 2) / band) * band; y < camY + cv.height / 2 + band; y += band * 2) {
+      cx.fillRect(0, y + oy, cv.width, band);
+    }
+    // Map border
+    cx.strokeStyle = MAP.border; cx.lineWidth = 14;
+    cx.strokeRect(ox, oy, mapW, mapH);
 
-          // Error decay: absorb reconciliation correction as decaying offset
-          for (const c of myCells) {
-            const old = oldPos.get(c.cellId);
-            if (old) {
-              c.errX = old.errX + (old.x - c.x);
-              c.errY = old.errY + (old.y - c.y);
-            }
-          }
-
-          const total = myCells.reduce((s, c) => s + c.mass, 0);
-          lastMass = Math.round(total);
-          if (total > peakMass) peakMass = total;
-        } else if (snap.self_state.cellCount === 0) {
-          // Dead — server still sends snapshots (spectating killer)
-          if (alive) {
-            console.log(`[DEATH] Detected via snapshot: tick=${snap.tick} myId=${myId}`);
-            alive = false;
-            for (const c of myCells) { wobblePhases.delete(c.cellId); }
-            myCells = [];
-            deathTime = now;
-          }
-          // Camera follows killer's view (server sends killer's cam position)
-        }
-
-        // RTT
-        const sendTime = inputSendTimes.get(snap.self_state.lastInputSeq);
-        if (sendTime) smoothRtt = smoothRtt * 0.9 + (now - sendTime) * 0.1;
-      }
-
-      // Adaptive interpolation delay
-      if (lastSnapTime > 0) {
-        const interval = now - lastSnapTime;
-        const jitter = Math.abs(interval - smoothInterval);
-        smoothInterval = smoothInterval * 0.9 + interval * 0.1;
-        smoothJitter = smoothJitter * 0.9 + jitter * 0.1;
-        interpDelay = clamp(smoothInterval + 2 * smoothJitter, INTERP_DELAY_MIN, INTERP_DELAY_MAX);
-      }
-      lastSnapTime = now;
-
-      // Clock sync (slow EWMA to resist RTT jitter)
-      const measuredOffset = now - smoothRtt / 2 - snap.tick * TICK_MS;
-      clockOffset = clockOffset === null ? measuredOffset : clockOffset * 0.98 + measuredOffset * 0.02;
-      const serverTime = clockOffset + snap.tick * TICK_MS;
-
-      interpBuffer.push({time: serverTime, ...snap});
-      while (interpBuffer.length > 30) interpBuffer.shift();
+    // Scenery, culled to the viewport
+    const pad = 120;
+    for (const s of scenery) {
+      const sx = s.x + ox, sy = s.y + oy;
+      if (sx < -pad || sy < -pad || sx > cv.width + pad || sy > cv.height + pad) continue;
+      if (s.type === 'tree') drawTree(sx, sy, s.s);
+      else if (s.type === 'bush') drawBush(sx, sy, s.s);
+      else if (s.type === 'rock') drawRock(sx, sy, s.s);
+      else if (s.type === 'tuft') drawTuft(sx, sy, s.s);
+      else drawFlower(sx, sy, s.s);
     }
 
-    function getInterpState(now) {
-      const renderTime = now - interpDelay;
-      for (let i = interpBuffer.length - 2; i >= 0; i--) {
-        if (interpBuffer[i].time <= renderTime && interpBuffer[i+1].time > renderTime) {
-          const a = interpBuffer[i], b = interpBuffer[i+1];
-          const t = clamp((renderTime - a.time) / (b.time - a.time), 0, 1);
-          return {a, b, t};
-        }
+    // Areas under everything
+    for (const a of areas) {
+      const sx = a.x + ox, sy = a.y + oy;
+      if (a.kind === AREA_HEAL) {
+        cx.globalAlpha = 0.30; cx.fillStyle = '#8dffb0';
+        cx.beginPath(); cx.arc(sx, sy, a.r, 0, 7); cx.fill();
+        cx.globalAlpha = 0.9; cx.strokeStyle = '#3ddc84'; cx.lineWidth = 4; cx.stroke();
+      } else if (a.kind === AREA_BEAM) {
+        cx.globalAlpha = a.life * 0.5; cx.fillStyle = '#cfe9ff';
+        cx.beginPath(); cx.arc(sx, sy, a.r, 0, 7); cx.fill();
+      } else {
+        const t = 1 - a.life;
+        cx.globalAlpha = a.life; cx.strokeStyle = '#ffd23f'; cx.lineWidth = 7;
+        cx.beginPath(); cx.arc(sx, sy, a.r * (0.4 + t * 0.6), 0, 7); cx.stroke();
       }
-      if (interpBuffer.length >= 2) {
-        const a = interpBuffer[interpBuffer.length - 2];
-        const b = interpBuffer[interpBuffer.length - 1];
-        const dt = b.time - a.time;
-        if (dt > 0) {
-          const t = clamp((renderTime - a.time) / dt, 1, 1 + EXTRAP_MAX_MS / dt);
-          return {a, b, t};
-        }
-      }
-      if (interpBuffer.length > 0) {
-        const latest = interpBuffer[interpBuffer.length - 1];
-        return {a: latest, b: latest, t: 1};
-      }
-      return null;
+      cx.globalAlpha = 1;
     }
 
-    // --- Rendering ---
-
-    function drawGrid() {
-      ctx.strokeStyle = darkMode ? "#2a2a40" : "#c8c8c8";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      // Compute visible grid range in game coords
-      const left = camX - canvas.width / 2 / zoom;
-      const right = camX + canvas.width / 2 / zoom;
-      const top_ = camY - canvas.height / 2 / zoom;
-      const bottom = camY + canvas.height / 2 / zoom;
-      const startX = Math.floor(left / GRID_SPACING) * GRID_SPACING;
-      const startY = Math.floor(top_ / GRID_SPACING) * GRID_SPACING;
-      for (let x = startX; x <= right; x += GRID_SPACING) {
-        const sx = ((x - camX) * zoom + canvas.width / 2) | 0;
-        ctx.moveTo(sx + 0.5, 0);
-        ctx.lineTo(sx + 0.5, canvas.height);
+    // Remote actors, all sampled at the same server instant
+    const st = interpState(now);
+    const drawList = [];
+    if (st) {
+      const bm = new Map();
+      for (const a of st.b.actors) bm.set(a.id, a);
+      for (const a of st.a.actors) {
+        if (a.id === myId) continue;
+        const b = bm.get(a.id);
+        const e = b
+          ? { ...a, x: a.x + (b.x - a.x) * st.t, y: a.y + (b.y - a.y) * st.t,
+              flags: b.flags, hpPct: b.hpPct, face: b.face }
+          : a;
+        if (e.flags & AF_ALIVE) drawList.push(e);
       }
-      for (let y = startY; y <= bottom; y += GRID_SPACING) {
-        const sy = ((y - camY) * zoom + canvas.height / 2) | 0;
-        ctx.moveTo(0, sy + 0.5);
-        ctx.lineTo(canvas.width, sy + 0.5);
-      }
-      ctx.stroke();
+    }
+    if (alive && mine) {
+      drawList.push({ id: myId, x: dispX, y: dispY, class: mine.class,
+        hpPct: mine.hp / Math.max(1, mine.maxHp), flags: mine.flags | AF_ALIVE, face: aim, me: true });
+    }
+    drawList.sort((p, q) => p.y - q.y);   // painter's order
+
+    for (const a of drawList) {
+      const cls = CLASSES[a.class] || CLASSES[0];
+      drawChar(a.x + ox, a.y + oy, a,
+        a.me ? '#ffd23f' : (a.flags & AF_BOT ? 'rgba(255,255,255,.55)' : '#ff8a8a'),
+        cls.emoji, !a.me, a.me ? null : nameCache.get(a.id));
     }
 
-    function drawMapBorder() {
-      ctx.save();
-      ctx.translate(canvas.width / 2, canvas.height / 2);
-      ctx.scale(zoom, zoom);
-      ctx.translate(-Math.round(camX * zoom) / zoom, -Math.round(camY * zoom) / zoom);
-      ctx.strokeStyle = darkMode ? "#555" : "#333333";
-      ctx.lineWidth = 8;
-      ctx.strokeRect(0, 0, MAP_W, MAP_H);
-      ctx.restore();
+    // Projectiles
+    cx.font = '26px ' + EMO; cx.textAlign = 'center'; cx.textBaseline = 'middle';
+    for (const p of projectiles) {
+      cx.save(); cx.translate(p.x + ox, p.y + oy); cx.rotate(p.face);
+      cx.fillText(PROJ_ICON[p.kind] || '🔥', 0, 0); cx.restore();
     }
 
-    // Ease the storm toward its target between the server's 2Hz updates, using the
-    // same per-tick caps the server applies so the edge tracks it closely.
-    function updateStorm(dt) {
-      if (!storm) return;
-      const steps = dt / TICK_MS;
-      const ease = (cur, tgt, perTick) => {
-        const d = tgt - cur;
-        return cur + Math.sign(d) * Math.min(Math.abs(d), perTick * steps);
-      };
-      storm.r = ease(storm.r, storm.tr, STORM_R_SPEED);
-      storm.cx = ease(storm.cx, storm.tcx, STORM_C_SPEED);
-      storm.cy = ease(storm.cy, storm.tcy, STORM_C_SPEED);
-      storm.timer = Math.max(0, storm.timer - steps);
+    // Floating damage numbers
+    for (let i = floats.length - 1; i >= 0; i--) {
+      const f = floats[i];
+      const age = (now - f.t) / 900;
+      if (age >= 1) { floats.splice(i, 1); continue; }
+      cx.globalAlpha = 1 - age;
+      cx.font = (f.crit ? '900 26px ' : '900 19px ') + '"Comic Sans MS",sans-serif';
+      cx.lineWidth = 4; cx.strokeStyle = '#1f3b2c';
+      cx.fillStyle = f.crit ? '#ffd23f' : '#fff';
+      const tx = f.x + ox, ty = f.y + oy - 44 - age * 40;
+      cx.strokeText((f.crit ? '💥' : '') + f.val, tx, ty);
+      cx.fillText((f.crit ? '💥' : '') + f.val, tx, ty);
+      cx.globalAlpha = 1;
     }
 
-    function inStorm(x, y) {
-      if (!storm) return false;
-      const dx = x - storm.cx, dy = y - storm.cy;
-      return dx * dx + dy * dy > storm.r * storm.r;
-    }
-
-    // Draws in WORLD space — call inside the camera transform. Tints everything
-    // outside the safe zone by filling a screen-sized rect with the circle punched
-    // out (evenodd), then outlines the edge.
-    function drawStorm() {
-      if (!storm) return;
-      const halfW = canvas.width / 2 / zoom, halfH = canvas.height / 2 / zoom;
-      const left = camX - halfW, top = camY - halfH;
-      const w = halfW * 2, h = halfH * 2;
-      // Nothing to shade if the zone still covers the whole view
-      const cornerDist = Math.hypot(
-        Math.max(Math.abs(left - storm.cx), Math.abs(left + w - storm.cx)),
-        Math.max(Math.abs(top - storm.cy), Math.abs(top + h - storm.cy))
+    // Storm: tint everything outside the safe circle, then outline it
+    if (storm) {
+      const cd = Math.hypot(
+        Math.max(Math.abs(camX - cv.width / 2 - storm.cx), Math.abs(camX + cv.width / 2 - storm.cx)),
+        Math.max(Math.abs(camY - cv.height / 2 - storm.cy), Math.abs(camY + cv.height / 2 - storm.cy))
       );
-      if (cornerDist > storm.r) {
-        ctx.beginPath();
-        ctx.rect(left, top, w, h);
-        ctx.arc(storm.cx, storm.cy, storm.r, 0, Math.PI * 2);
-        ctx.fillStyle = "rgba(150, 60, 220, 0.22)";
-        ctx.fill("evenodd");
+      if (cd > storm.r) {
+        cx.beginPath();
+        cx.rect(0, 0, cv.width, cv.height);
+        cx.arc(storm.cx + ox, storm.cy + oy, storm.r, 0, 7);
+        cx.fillStyle = 'rgba(150,60,220,0.24)';
+        cx.fill('evenodd');
       }
-      ctx.beginPath();
-      ctx.arc(storm.cx, storm.cy, storm.r, 0, Math.PI * 2);
-      ctx.strokeStyle = "#c78bff";
-      ctx.lineWidth = 4 / zoom;
-      ctx.stroke();
-      // Target ring — where the edge is heading, so you can move early
+      cx.beginPath(); cx.arc(storm.cx + ox, storm.cy + oy, storm.r, 0, 7);
+      cx.strokeStyle = '#c78bff'; cx.lineWidth = 5; cx.stroke();
       if (storm.tr < storm.r - 1) {
-        ctx.beginPath();
-        ctx.arc(storm.tcx, storm.tcy, storm.tr, 0, Math.PI * 2);
-        ctx.strokeStyle = "rgba(199, 139, 255, 0.5)";
-        ctx.lineWidth = 2 / zoom;
-        ctx.setLineDash([12 / zoom, 10 / zoom]);
-        ctx.stroke();
-        ctx.setLineDash([]);
+        cx.beginPath(); cx.arc(storm.tcx + ox, storm.tcy + oy, storm.tr, 0, 7);
+        cx.strokeStyle = 'rgba(199,139,255,.55)'; cx.lineWidth = 3;
+        cx.setLineDash([14, 11]); cx.stroke(); cx.setLineDash([]);
       }
     }
 
-    function drawCell(x, y, radius, colorIdx, name, showName, cellId, time) {
-      const color = CELL_COLORS[colorIdx % CELL_COLORS.length];
-      const screenR = radius * zoom;
-      if (cellId != null && screenR > WOBBLE_MIN_SCREEN_R) {
-        drawWobbleCell(ctx, x, y, radius, cellId, time);
-      } else {
-        // Simple circle for small/distant cells
-        ctx.beginPath();
-        ctx.arc(x, y, radius, 0, Math.PI * 2);
-      }
-      ctx.fillStyle = color;
-      ctx.fill();
-      ctx.strokeStyle = darkenColor(color, 0.7);
-      ctx.lineWidth = Math.max(3, radius * 0.06);
-      ctx.stroke();
+    drawHud(now);
+    requestAnimationFrame(frame);
+  }
 
-      // Name text (only if large enough on screen)
-      if (showName && name) {
-        const screenRadius = radius * zoom;
-        if (screenRadius > 20) {
-          const fontSize = Math.max(12, radius * 0.4);
-          ctx.font = `bold ${fontSize}px sans-serif`;
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.lineWidth = 3;
-          ctx.strokeStyle = "#000";
-          ctx.strokeText(name, x, y);
-          ctx.fillStyle = "#fff";
-          ctx.fillText(name, x, y);
-        }
-      }
-    }
+  function drawHud(now) {
+    // Kill feed
+    cx.textAlign = 'left'; cx.textBaseline = 'alphabetic';
+    cx.font = '900 14px "Comic Sans MS",sans-serif';
+    killFeed.forEach((k, i) => {
+      const age = (now - k.t) / 7000;
+      if (age >= 1) return;
+      cx.globalAlpha = Math.min(1, (1 - age) * 3);
+      cx.lineWidth = 4; cx.strokeStyle = '#1f3b2c'; cx.fillStyle = k.color;
+      cx.strokeText(k.text, 14, 26 + i * 21);
+      cx.fillText(k.text, 14, 26 + i * 21);
+      cx.globalAlpha = 1;
+    });
 
-    function drawVirus(x, y) {
-      const SPIKES = 20;
-      const baseR = massToRadius(100); // virus radius
-      ctx.globalAlpha = 0.6;
-      ctx.fillStyle = "#33ff33";
-      ctx.strokeStyle = "#20cc20";
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      for (let i = 0; i <= SPIKES * 2; i++) {
-        const angle = (i / (SPIKES * 2)) * Math.PI * 2;
-        const r = (i % 2 === 0) ? baseR * 1.15 : baseR * 0.85;
-        const px = x + Math.cos(angle) * r;
-        const py = y + Math.sin(angle) * r;
-        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
-      }
-      ctx.closePath();
-      ctx.fill();
-      ctx.stroke();
-      ctx.globalAlpha = 1.0;
-    }
+    // Alive counter
+    cx.textAlign = 'center';
+    cx.font = '900 24px "Comic Sans MS",sans-serif';
+    cx.lineWidth = 5; cx.strokeStyle = '#1f3b2c'; cx.fillStyle = '#fff';
+    const at = `👥 ${aliveCount} alive`;
+    cx.strokeText(at, cv.width / 2, 34); cx.fillText(at, cv.width / 2, 34);
 
-    function drawPellets() {
-      for (const [, p] of pellets) {
-        const sx = (p.x - camX) * zoom + canvas.width / 2;
-        const sy = (p.y - camY) * zoom + canvas.height / 2;
-        const sr = 5 * zoom;
-        // Skip if off screen or too small
-        if (sr < 0.5) continue;
-        if (sx + sr < 0 || sx - sr > canvas.width || sy + sr < 0 || sy - sr > canvas.height) continue;
-        ctx.beginPath();
-        ctx.arc(sx, sy, Math.max(sr, 1), 0, Math.PI * 2);
-        ctx.fillStyle = PELLET_COLORS[p.color % PELLET_COLORS.length];
-        ctx.fill();
-      }
-    }
-
-    function drawLeaderboard() {
-      const x = canvas.width - 210, y = 10, w = 200;
-      const rowH = 22, headerH = 30;
-
-      // Check if we're in the top 10
-      const inTop10 = leaderboard.some(e => e.id === myId);
-      // If not, compute our rank and replace the 10th slot
-      let myRank = -1;
-      let displayList = [...leaderboard];
-      if (!inTop10 && myId !== null && alive && lastMass > 0) {
-        myRank = leaderboard.filter(e => e.mass > lastMass).length + 1;
-        if (displayList.length >= 10) {
-          displayList[9] = {id: myId, mass: lastMass, rank: myRank};
-        } else {
-          displayList.push({id: myId, mass: lastMass, rank: myRank});
-        }
-      }
-
-      const h = headerH + displayList.length * rowH + 8;
-      ctx.fillStyle = "rgba(0,0,0,0.4)";
-      ctx.beginPath();
-      ctx.roundRect(x, y, w, h, 4);
-      ctx.fill();
-
-      ctx.fillStyle = "#fff";
-      ctx.font = "bold 14px sans-serif";
-      ctx.textAlign = "center";
-      ctx.fillText("Leaderboard", x + w / 2, y + 20);
-
-      ctx.font = "13px sans-serif";
-      ctx.textAlign = "left";
-      for (let i = 0; i < displayList.length; i++) {
-        const entry = displayList[i];
-        const ey = y + headerH + i * rowH;
-        const rank = entry.rank || (i + 1);
-        const isSelf = entry.id === myId;
-        if (isSelf) {
-          ctx.fillStyle = "rgba(255,255,255,0.2)";
-          ctx.fillRect(x + 4, ey, w - 8, rowH);
-        }
-        ctx.fillStyle = isSelf ? "#ffff44" : "#fff";
-        const name = nameCache.get(entry.id) || `Player ${entry.id}`;
-        const em = classEmoji(entry.id);
-        ctx.textAlign = "left";
-        ctx.fillText(`${rank}. ${em}${name}`, x + 12, ey + 16);
-        ctx.textAlign = "right";
-        ctx.fillText(Math.round(entry.mass), x + w - 12, ey + 16);
-      }
-    }
-
-    function drawMinimap() {
-      const size = 150;
-      const mx = canvas.width - size - 10;
-      const my = canvas.height - size - 10;
-      const scale = size / Math.max(MAP_W, MAP_H);
-
-      ctx.fillStyle = "rgba(0,0,0,0.3)";
-      ctx.fillRect(mx, my, size, size);
-      ctx.strokeStyle = "rgba(255,255,255,0.4)";
-      ctx.lineWidth = 1;
-      ctx.strokeRect(mx, my, size, size);
-
-      // Map boundary
-      ctx.strokeStyle = "#fff";
-      ctx.strokeRect(mx, my, MAP_W * scale, MAP_H * scale);
-
-      // Storm: current edge solid, next target dashed — this is how you decide
-      // which way to run, so it matters more here than anywhere else on screen.
-      if (storm) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(mx, my, size, size);
-        ctx.clip();
-        ctx.beginPath();
-        ctx.arc(mx + storm.cx * scale, my + storm.cy * scale, storm.r * scale, 0, Math.PI * 2);
-        ctx.strokeStyle = "#c78bff";
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-        if (storm.tr < storm.r - 1) {
-          ctx.beginPath();
-          ctx.arc(mx + storm.tcx * scale, my + storm.tcy * scale, storm.tr * scale, 0, Math.PI * 2);
-          ctx.strokeStyle = "rgba(199, 139, 255, 0.6)";
-          ctx.lineWidth = 1;
-          ctx.setLineDash([3, 3]);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
-        ctx.restore();
-      }
-
-      // Own position
-      if (myCells.length > 0) {
-        let totalMass = 0, cx = 0, cy = 0;
-        for (const c of myCells) { cx += c.x * c.mass; cy += c.y * c.mass; totalMass += c.mass; }
-        cx /= totalMass; cy /= totalMass;
-        const dotSize = clamp(totalMass / 100, 3, 10);
-        ctx.beginPath();
-        ctx.arc(mx + cx * scale, my + cy * scale, dotSize, 0, Math.PI * 2);
-        ctx.fillStyle = myCells[0] ? CELL_COLORS[myCells[0].color % CELL_COLORS.length] : "#fff";
-        ctx.fill();
-      }
-    }
-
-    function drawKillFeed() {
-      const now = performance.now();
-      // Remove expired entries
-      while (killFeed.length > 0 && now - killFeed[0].time > KILL_FEED_DURATION) killFeed.shift();
-      if (killFeed.length === 0) return;
-      const x = 10, startY = 10, rowH = 24;
-      ctx.font = "13px sans-serif";
-      ctx.textAlign = "left";
-      for (let i = 0; i < killFeed.length; i++) {
-        const entry = killFeed[i];
-        const age = now - entry.time;
-        const alpha = age > KILL_FEED_DURATION - 1000 ? (KILL_FEED_DURATION - age) / 1000 : 1;
-        const y = startY + i * rowH;
-        const w = ctx.measureText(entry.text).width + 16;
-        ctx.globalAlpha = alpha * 0.5;
-        ctx.fillStyle = "#000";
-        ctx.beginPath();
-        ctx.roundRect(x, y, w, 20, 3);
-        ctx.fill();
-        ctx.globalAlpha = alpha;
-        ctx.fillStyle = entry.color;
-        ctx.fillText(entry.text, x + 8, y + 15);
-      }
-      ctx.globalAlpha = 1.0;
-    }
-
-    function drawTouchButtons() {
-      if (!isTouchDevice) return;
-      updateTouchBtnPositions();
-      ctx.globalAlpha = 0.3;
-      // Split button (left)
-      ctx.beginPath();
-      ctx.arc(splitBtnPos.x, splitBtnPos.y, TOUCH_BTN_R, 0, Math.PI * 2);
-      ctx.fillStyle = "#fff";
-      ctx.fill();
-      ctx.strokeStyle = "#aaa";
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      // Eject button (right)
-      ctx.beginPath();
-      ctx.arc(ejectBtnPos.x, ejectBtnPos.y, TOUCH_BTN_R, 0, Math.PI * 2);
-      ctx.fillStyle = ejectHeld ? "#8f8" : "#fff";
-      ctx.fill();
-      ctx.strokeStyle = "#aaa";
-      ctx.lineWidth = 2;
-      ctx.stroke();
-      ctx.globalAlpha = 0.7;
-      // Labels
-      ctx.fillStyle = "#333";
-      ctx.font = "bold 14px sans-serif";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText("Split", splitBtnPos.x, splitBtnPos.y);
-      ctx.fillText("Eject", ejectBtnPos.x, ejectBtnPos.y);
-      ctx.globalAlpha = 1.0;
-    }
-
-    function drawHUD(dt) {
-      const loss = packetCount > 0 ? (lostPackets / (packetCount + lostPackets) * 100) : 0;
-      const fps = dt > 0 ? Math.round(1000 / dt) : 0;
-      const x = 10, y = canvas.height - 144;
-      ctx.fillStyle = "rgba(0,0,0,0.4)";
-      ctx.beginPath();
-      ctx.roundRect(x, y, 190, 146, 4);
-      ctx.fill();
-      ctx.font = "11px monospace"; ctx.textAlign = "left";
-      ctx.fillStyle = "#0f0";
-      ctx.fillText(`FPS: ${fps} | RTT: ${Math.round(smoothRtt)}ms`, x + 8, y + 16);
-      ctx.fillText(`Loss: ${loss.toFixed(1)}% | Interp: ${Math.round(interpDelay)}ms (${interpStats.interpolated}/${interpStats.interpolated + interpStats.smoothed}, buf ${interpStats.bufferDepth})`, x + 8, y + 30);
-      // Server stats
-      const bp = serverStats.budgetPct;
-      ctx.fillStyle = bp > 80 ? "#f44" : bp > 50 ? "#ff0" : "#0f0";
-      ctx.fillText(`Tick: ${(serverStats.tickUs / 1000).toFixed(3)}ms (${bp.toFixed(1)}%)`, x + 8, y + 46);
-      const peakMs = (serverStats.peakUs / 1000).toFixed(3);
-      ctx.fillStyle = serverStats.peakUs > 40000 ? "#f44" : serverStats.peakUs > 25000 ? "#ff0" : "#0f0";
-      ctx.fillText(`Peak: ${peakMs}ms`, x + 8, y + 60);
-      ctx.fillStyle = "#0f0";
-      ctx.fillText(`Cells: ${serverStats.cells} | Eject: ${serverStats.ejected}`, x + 8, y + 76);
-      const memStr = serverStats.memKb > 1024 ? `${(serverStats.memKb / 1024).toFixed(1)}MB` : `${serverStats.memKb}KB`;
-      ctx.fillText(`${serverStats.clients} players | ${serverStats.bots} bots | ${memStr}`, x + 8, y + 90);
-      ctx.fillStyle = "#888";
-      ctx.fillText(`ID: ${myId !== null ? myId : '—'}`, x + 8, y + 106);
-      ctx.fillStyle = "#4af";
-      ctx.fillText(`[Debug Dashboard]`, x + 8, y + 120);
-    }
-
-    // Storm status: countdown to the next shrink, plus a warning while you're caught
-    // outside it. Sits just above the score so both read as one block.
-    function drawStormHud() {
-      if (!storm) return;
+    if (storm) {
       const secs = Math.ceil(storm.timer * TICK_MS / 1000);
-      const closed = storm.tr <= STORM_MIN_RADIUS + 1 && storm.r <= STORM_MIN_RADIUS + 1;
-      const caught = alive && myCells.length > 0 &&
-        inStorm(myCells[0].dispX !== undefined ? myCells[0].dispX : myCells[0].x,
-                myCells[0].dispY !== undefined ? myCells[0].dispY : myCells[0].y);
-      ctx.font = "bold 16px sans-serif";
-      ctx.textAlign = "center";
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = "#000";
-      const label = closed ? "🌀 Final zone" : `🌀 Shrinks in ${secs}s`;
-      ctx.strokeText(label, canvas.width / 2, canvas.height - 46);
-      ctx.fillStyle = "#c78bff";
-      ctx.fillText(label, canvas.width / 2, canvas.height - 46);
+      const caught = alive && inStorm(predX, predY);
+      cx.font = '900 16px "Comic Sans MS",sans-serif';
+      const label = `🌀 shrinks in ${secs}s`;
+      cx.lineWidth = 4; cx.strokeStyle = '#1f3b2c'; cx.fillStyle = '#e6ccff';
+      cx.strokeText(label, cv.width / 2, 58); cx.fillText(label, cv.width / 2, 58);
       if (caught) {
-        // Pulse so it registers in peripheral vision while you're running
-        const pulse = 0.6 + 0.4 * Math.sin(performance.now() / 140);
-        ctx.font = "bold 22px sans-serif";
-        ctx.strokeText("⚠️ IN THE STORM", canvas.width / 2, canvas.height - 72);
-        ctx.fillStyle = `rgba(255, 90, 90, ${pulse})`;
-        ctx.fillText("⚠️ IN THE STORM", canvas.width / 2, canvas.height - 72);
+        const pulse = 0.55 + 0.45 * Math.sin(now / 140);
+        cx.font = '900 22px "Comic Sans MS",sans-serif';
+        cx.strokeText('⚠️ IN THE STORM', cv.width / 2, 86);
+        cx.fillStyle = `rgba(255,90,90,${pulse})`;
+        cx.fillText('⚠️ IN THE STORM', cv.width / 2, 86);
       }
     }
 
-    // Ability readout: class badge, cooldown sweep, and any active effect. Anchored
-    // bottom-left so it never fights the minimap or the storm warning.
-    function drawAbilityHud() {
-      if (!selfAbility || !alive) return;
-      const cls = CLASSES[selfAbility.classId] || CLASSES[0];
-      const size = 52;
-      // Right of the debug/stats panel (x=10, 190 wide), which draws after this and
-      // would otherwise bury the badge in the same corner.
-      let x = 210, y = canvas.height - size - 14;
-      if (isTouchDevice) {
-        // On touch the badge IS the button, so draw it on the hit region
-        updateTouchBtnPositions();
-        x = abilityBtnPos.x - size / 2;
-        y = abilityBtnPos.y - size / 2;
+    if (!mine) return;
+
+    // Health bar
+    const bw = 300, bx = cv.width / 2 - bw / 2, by = cv.height - 74;
+    cx.fillStyle = '#2a3d33'; wRoundRect(bx - 3, by - 3, bw + 6, 26, 9); cx.fill();
+    const frac = Math.max(0, mine.hp) / Math.max(1, mine.maxHp);
+    cx.fillStyle = frac <= 0.3 ? '#ff4d4d' : '#5fd35f';
+    wRoundRect(bx, by, bw * frac, 20, 7); cx.fill();
+    cx.font = '900 14px "Comic Sans MS",sans-serif'; cx.textAlign = 'center';
+    cx.lineWidth = 3; cx.strokeStyle = '#1f3b2c'; cx.fillStyle = '#fff';
+    const hpText = `${Math.max(0, Math.round(mine.hp))} / ${mine.maxHp}`;
+    cx.strokeText(hpText, cv.width / 2, by + 15);
+    cx.fillText(hpText, cv.width / 2, by + 15);
+
+    // Ability bar: basic attack + Q/E/R with cooldown sweeps
+    const cls = CLASSES[mine.class] || CLASSES[0];
+    const slots = [
+      { icon:'⚔️', key:'SPC', cd:mine.atkCd },
+      { icon:cls.kit[0][0], key:'Q', cd:mine.cd[0] },
+      { icon:cls.kit[1][0], key:'E', cd:mine.cd[1] },
+      { icon:cls.kit[2][0], key:'R', cd:mine.cd[2] },
+    ];
+    const sw = 62, gap = 8, total = slots.length * sw + (slots.length - 1) * gap;
+    let sx0 = cv.width / 2 - total / 2, sy0 = cv.height - 46;
+    slots.forEach(s => {
+      cx.fillStyle = 'rgba(20,40,25,.72)';
+      wRoundRect(sx0, sy0, sw, sw * 0.62, 8); cx.fill();
+      if (s.cd > 0) {
+        cx.fillStyle = 'rgba(120,180,255,.38)';
+        const h = sw * 0.62 * s.cd;
+        cx.fillRect(sx0, sy0 + sw * 0.62 - h, sw, h);
       }
-      const ready = selfAbility.cd === 0;
+      cx.strokeStyle = s.cd > 0 ? 'rgba(255,255,255,.3)' : '#ffd23f';
+      cx.lineWidth = 3; wRoundRect(sx0, sy0, sw, sw * 0.62, 8); cx.stroke();
+      cx.font = '20px ' + EMO; cx.textAlign = 'center'; cx.textBaseline = 'middle';
+      cx.globalAlpha = s.cd > 0 ? 0.45 : 1;
+      cx.fillStyle = '#fff'; cx.fillText(s.icon, sx0 + sw / 2, sy0 + sw * 0.28);
+      cx.globalAlpha = 1;
+      cx.font = '900 10px "Comic Sans MS",sans-serif'; cx.textBaseline = 'alphabetic';
+      cx.fillStyle = s.cd > 0 ? '#bbb' : '#ffd23f';
+      cx.fillText(s.key, sx0 + sw / 2, sy0 + sw * 0.56);
+      sx0 += sw + gap;
+    });
 
-      ctx.fillStyle = "rgba(0,0,0,0.45)";
-      ctx.fillRect(x, y, size, size);
-      // Cooldown sweep fills from the bottom as it recovers
-      if (!ready) {
-        const frac = 1 - selfAbility.cd / ABILITY_COOLDOWN_TICKS;
-        ctx.fillStyle = "rgba(80, 160, 255, 0.35)";
-        ctx.fillRect(x, y + size * (1 - frac), size, size * frac);
-      }
-      ctx.strokeStyle = ready ? "#4CAF50" : "rgba(255,255,255,0.35)";
-      ctx.lineWidth = 2;
-      ctx.strokeRect(x, y, size, size);
-
-      ctx.textAlign = "center";
-      ctx.font = "24px sans-serif";
-      ctx.globalAlpha = ready ? 1 : 0.5;
-      ctx.fillText(cls.emoji, x + size / 2, y + size / 2 + 8);
-      ctx.globalAlpha = 1;
-
-      ctx.font = "bold 11px monospace";
-      ctx.fillStyle = ready ? "#4CAF50" : "#ccc";
-      ctx.fillText(ready ? "Q" : Math.ceil(selfAbility.cd * TICK_MS / 1000) + "s",
-                   x + size / 2, y + size - 4);
-
-      // Active effects, stacked above the badge
-      const active = [];
-      if (selfAbility.invuln > 0) active.push(["🛡️ Bulwark", "#7fd8ff"]);
-      if (selfAbility.dash > 0) active.push(["💨 Dash", "#ffd75e"]);
-      if (selfAbility.slow > 0) active.push(["❄️ Slowed", "#8ecbff"]);
-      ctx.font = "bold 13px sans-serif";
-      ctx.textAlign = "left";
-      active.forEach((a, i) => {
-        ctx.lineWidth = 3;
-        ctx.strokeStyle = "#000";
-        ctx.strokeText(a[0], x, y - 8 - i * 17);
-        ctx.fillStyle = a[1];
-        ctx.fillText(a[0], x, y - 8 - i * 17);
-      });
-    }
-
-    // Frost Nova blast rings, in WORLD space — call inside the camera transform.
-    function drawNovaFx(now) {
-      for (let i = novaFx.length - 1; i >= 0; i--) {
-        const age = now - novaFx[i].time;
-        if (age > 600) { novaFx.splice(i, 1); continue; }
-        const t = age / 600;
-        ctx.beginPath();
-        ctx.arc(novaFx[i].x, novaFx[i].y, NOVA_RADIUS * t, 0, Math.PI * 2);
-        ctx.strokeStyle = `rgba(140, 210, 255, ${1 - t})`;
-        ctx.lineWidth = 5 / zoom;
-        ctx.stroke();
+    // Minimap with the storm rings — the whole point is deciding which way to run
+    const ms = 132, mx = cv.width - ms - 14, my = 14;
+    const sc = ms / Math.max(mapW, mapH);
+    cx.fillStyle = 'rgba(20,40,25,.55)'; wRoundRect(mx, my, ms, ms, 8); cx.fill();
+    cx.strokeStyle = 'rgba(255,255,255,.5)'; cx.lineWidth = 2;
+    wRoundRect(mx, my, ms, ms, 8); cx.stroke();
+    cx.save(); wRoundRect(mx, my, ms, ms, 8); cx.clip();
+    if (storm) {
+      cx.beginPath();
+      cx.arc(mx + storm.cx * sc, my + storm.cy * sc, storm.r * sc, 0, 7);
+      cx.strokeStyle = '#c78bff'; cx.lineWidth = 2; cx.stroke();
+      if (storm.tr < storm.r - 1) {
+        cx.beginPath();
+        cx.arc(mx + storm.tcx * sc, my + storm.tcy * sc, storm.tr * sc, 0, 7);
+        cx.strokeStyle = 'rgba(199,139,255,.65)'; cx.lineWidth = 1.5;
+        cx.setLineDash([3, 3]); cx.stroke(); cx.setLineDash([]);
       }
     }
-
-    function drawScore() {
-      const text = `Score: ${lastMass}`;
-      ctx.font = "bold 20px sans-serif";
-      ctx.textAlign = "center";
-      ctx.lineWidth = 3;
-      ctx.strokeStyle = "#000";
-      ctx.strokeText(text, canvas.width / 2, canvas.height - 20);
-      ctx.fillStyle = "#fff";
-      ctx.fillText(text, canvas.width / 2, canvas.height - 20);
+    if (alive) {
+      cx.beginPath(); cx.arc(mx + predX * sc, my + predY * sc, 4, 0, 7);
+      cx.fillStyle = '#ffd23f'; cx.fill();
     }
+    cx.restore();
 
-    function render() {
-      const now = performance.now();
-      const dt = now - lastRenderTime;
-      lastRenderTime = now;
+    // Touch stick
+    if (stick) {
+      cx.globalAlpha = 0.3; cx.fillStyle = '#fff';
+      cx.beginPath(); cx.arc(stick.ox, stick.oy, 52, 0, 7); cx.fill();
+      cx.globalAlpha = 0.55;
+      const l = Math.min(Math.hypot(stick.dx, stick.dy), 52) || 0;
+      const a = Math.atan2(stick.dy, stick.dx);
+      cx.beginPath();
+      cx.arc(stick.ox + Math.cos(a) * l, stick.oy + Math.sin(a) * l, 24, 0, 7);
+      cx.fill(); cx.globalAlpha = 1;
+    }
+  }
 
-      // Frame-rate-independent smoothing factor
-      const cellAlpha = 1 - Math.pow(0.5, dt / SMOOTH_HALFLIFE_MS);
-      const camAlpha = 1 - Math.pow(0.5, dt / 40);
-      const zoomAlpha = 1 - Math.pow(0.5, dt / 80);
-
-      updateStorm(dt);
-
-      // Fixed-timestep prediction + error decay.
-      // Steps must be whole server ticks: the server recomputes its distance
-      // damping every discrete step, so scaling one step by frame delta drifts
-      // near the target point. Display interpolates between the last two steps
-      // so motion stays smooth at any frame rate.
-      if (alive && myCells.length > 0) {
-        predictAccum += dt;
-        let steps = 0;
-        while (predictAccum >= TICK_MS && steps < MAX_PREDICT_STEPS) {
-          for (const c of myCells) { c.px = c.x; c.py = c.y; }
-          applyInputStep(myCells, targetDirX, targetDirY, 0);
-          predictAccum -= TICK_MS;
-          steps++;
+  // ===== Lobby =====
+  function renderClasses() {
+    const g = document.getElementById('classGrid');
+    g.innerHTML = '';
+    for (const c of CLASSES) {
+      const b = document.createElement('button');
+      b.innerHTML = `${c.emoji}<span>${c.name}</span>`;
+      if (c.id === selectedClass) b.className = 'sel';
+      b.onclick = () => {
+        selectedClass = c.id;
+        try { localStorage.setItem('fr_class', String(c.id)); } catch (e) {}
+        renderClasses();
+        if (streamWriter) {
+          streamWriter.write(new TextEncoder().encode(`!class:${selectedClass}\n`)).catch(() => {});
         }
-        if (steps === MAX_PREDICT_STEPS) predictAccum = 0; // drop backlog after a stall
-        const alpha = clamp(predictAccum / TICK_MS, 0, 1);
-
-        // Decay reconciliation error (100ms halflife)
-        const errDecay = Math.pow(0.5, dt / 100);
-        let totalMass = 0, cx = 0, cy = 0;
-        for (const c of myCells) {
-          c.errX = (c.errX || 0) * errDecay;
-          c.errY = (c.errY || 0) * errDecay;
-          // Snap error to zero when negligible
-          if (Math.abs(c.errX) < 0.01) c.errX = 0;
-          if (Math.abs(c.errY) < 0.01) c.errY = 0;
-          // Display = interpolated prediction + decaying error
-          const px = c.px !== undefined ? c.px : c.x;
-          const py = c.py !== undefined ? c.py : c.y;
-          c.dispX = px + (c.x - px) * alpha + c.errX;
-          c.dispY = py + (c.y - py) * alpha + c.errY;
-          cx += c.dispX * c.mass; cy += c.dispY * c.mass; totalMass += c.mass;
-        }
-        if (totalMass > 0) { targetCamX = cx / totalMass; targetCamY = cy / totalMass; }
-      }
-
-      // Smooth camera (frame-rate-independent)
-      camX += (targetCamX - camX) * camAlpha;
-      camY += (targetCamY - camY) * camAlpha;
-      zoom += (targetZoom - zoom) * zoomAlpha;
-
-      // Clear
-      ctx.fillStyle = darkMode ? "#1a1a2e" : "#f2fbf2";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-      // Grid (screen space, not transformed)
-      drawGrid();
-
-      // Map border (uses its own transform)
-      drawMapBorder();
-
-      // Pellets (screen space, manually transformed for performance)
-      drawPellets();
-
-      // World transform for remaining entities
-      ctx.save();
-      ctx.translate(canvas.width / 2, canvas.height / 2);
-      ctx.scale(zoom, zoom);
-      ctx.translate(-Math.round(camX * zoom) / zoom, -Math.round(camY * zoom) / zoom);
-
-      // Ejected mass from hold buffer (staggered: server sends every other tick, client holds last)
-      for (const ej of heldEjected) {
-        ctx.globalAlpha = 0.8;
-        ctx.beginPath();
-        ctx.arc(ej.x, ej.y, ej.radius, 0, Math.PI * 2);
-        ctx.fillStyle = CELL_COLORS[ej.color % CELL_COLORS.length];
-        ctx.fill();
-        ctx.globalAlpha = 1.0;
-      }
-
-      // Viruses (from reliable stream, updated ~1s)
-      for (const v of reliableViruses) {
-        drawVirus(v.x, v.y);
-      }
-
-      // Other players' cells — position comes from the interpolation buffer, so
-      // every remote entity is drawn at the SAME instant in server time
-      // (now - interpDelay) rather than each chasing the latest snapshot at its
-      // own rate. Exponential smoothing remains the fallback for cells that
-      // aren't in the interpolation window yet.
-      const interp = getInterpState(now);
-      let interpA = null, interpB = null, interpT = 0;
-      if (interp) {
-        interpT = interp.t;
-        interpA = new Map(); interpB = new Map();
-        for (const c of interp.a.cells) interpA.set(c.cellId, c);
-        for (const c of interp.b.cells) interpB.set(c.cellId, c);
-      }
-      let interpolated = 0, smoothed = 0;
-      const otherCells = [];
-      for (const [cellId, vis] of cellVisuals) {
-        const ca = interpA && interpA.get(cellId);
-        const cb = interpB && interpB.get(cellId);
-        if (ca && cb) {
-          // t can exceed 1 — getInterpState extrapolates up to EXTRAP_MAX_MS
-          // when snapshots stop arriving, instead of stalling then jumping.
-          vis.x = ca.x + (cb.x - ca.x) * interpT;
-          vis.y = ca.y + (cb.y - ca.y) * interpT;
-          vis.radius = ca.radius + (cb.radius - ca.radius) * interpT;
-          interpolated++;
-        } else if (cb) {
-          vis.x = cb.x; vis.y = cb.y; vis.radius = cb.radius;
-          interpolated++;
-        } else if (vis.tx !== undefined) {
-          vis.x += (vis.tx - vis.x) * cellAlpha;
-          vis.y += (vis.ty - vis.y) * cellAlpha;
-          vis.radius += (vis.tr - vis.radius) * cellAlpha;
-          smoothed++;
-        }
-        vis.cellId = cellId;
-        otherCells.push(vis);
-      }
-      interpStats.interpolated = interpolated;
-      interpStats.smoothed = smoothed;
-      interpStats.bufferDepth = interpBuffer.length;
-      otherCells.sort((a, b) => a.radius - b.radius);
-
-      // Draw other cells (circles first, then names)
-      const wobbleTime = now * 0.001; // seconds for sine wave frequencies
-      for (const c of otherCells) {
-        drawCell(c.x, c.y, c.radius, c.color, null, false, c.cellId, wobbleTime);
-      }
-      for (const c of otherCells) {
-        const name = (classEmoji(c.owner) + (nameCache.get(c.owner) || `${c.owner}`));
-        const screenR = c.radius * zoom;
-        if (screenR > 20 && name) {
-          const fontSize = Math.max(12, c.radius * 0.4);
-          ctx.font = `bold ${fontSize}px sans-serif`;
-          ctx.textAlign = "center";
-          ctx.textBaseline = "middle";
-          ctx.lineWidth = 3;
-          ctx.strokeStyle = "#000";
-          ctx.strokeText(name, c.x, c.y);
-          ctx.fillStyle = "#fff";
-          ctx.fillText(name, c.x, c.y);
-        }
-      }
-
-      // Draw own cells (predicted + error offset for smooth reconciliation)
-      if (alive && myCells.length > 0) {
-        const sorted = [...myCells].sort((a, b) => a.radius - b.radius);
-        for (const c of sorted) {
-          const dx = c.dispX !== undefined ? c.dispX : c.x + (c.errX || 0);
-          const dy = c.dispY !== undefined ? c.dispY : c.y + (c.errY || 0);
-          drawCell(dx, dy, c.radius, c.color, null, false, c.cellId, wobbleTime);
-        }
-        // Names on own cells (separate pass)
-        for (const c of sorted) {
-          const dx = c.dispX !== undefined ? c.dispX : c.x + (c.errX || 0);
-          const dy = c.dispY !== undefined ? c.dispY : c.y + (c.errY || 0);
-          const screenR = c.radius * zoom;
-          if (screenR > 20) {
-            const fontSize = Math.max(12, c.radius * 0.4);
-            ctx.font = `bold ${fontSize}px sans-serif`;
-            ctx.textAlign = "center";
-            ctx.textBaseline = "middle";
-            ctx.lineWidth = 3;
-            ctx.strokeStyle = "#000";
-            ctx.strokeText(myName, dx, dy);
-            ctx.fillStyle = "#fff";
-            ctx.fillText(myName, dx, dy);
-          }
-        }
-      }
-
-      drawNovaFx(now);
-
-      // Storm overlay last, so it tints every entity it has swallowed
-      drawStorm();
-
-      ctx.restore();
-
-      // HUD (screen space)
-      drawKillFeed();
-      drawLeaderboard();
-      drawMinimap();
-      drawStormHud();
-      drawAbilityHud();
-      drawScore();
-      drawHUD(dt);
-      drawTouchButtons();
-
-      // Spectate timer: show death screen after spectate duration (checked per-frame, not per-snapshot)
-      if (!alive && deathTime > 0 && now - deathTime > SPECTATE_DURATION) {
-        console.log(`[DEATH] Spectate timer expired, showing death screen`);
-        showDeath();
-        deathTime = 0;
-      }
-
-      // Snapshot timeout: if connected and ALIVE but no snapshots for 3s, reconnect
-      // Skip when dead — the reliable !dead: message already handled death, connection stays for respawn
-      if (alive) {
-        const snapshotRef = lastSnapTime > 0 ? lastSnapTime : connectTime;
-        if (myId !== null && snapshotRef > 0 && now - snapshotRef > 3000 && activeTransport) {
-          console.warn("No snapshots for 3s, forcing full reconnect");
-          resetGameState();
-          if (clientTickHandle) { clearInterval(clientTickHandle); clientTickHandle = null; }
-          dgWriter = null; streamWriter = null;
-          try { activeTransport.close(); } catch (_) {}
-          activeTransport = null;
-          showStatus("Reconnecting...", false);
-          main(currentRoom);
-        }
-      }
-
-      requestAnimationFrame(render);
-    }
-    requestAnimationFrame(render);
-
-    // --- Death screen ---
-    function showDeath() {
-      document.getElementById("deathScore").textContent = `Score: ${lastMass}`;
-      document.getElementById("deathPeak").textContent = `Peak: ${Math.round(peakMass)}`;
-      document.getElementById("death").style.display = "flex";
-    }
-
-    // --- Status display ---
-    const statusEl = document.getElementById("status");
-    function showStatus(msg, isError) {
-      statusEl.textContent = msg;
-      statusEl.className = isError ? "error" : "";
-      statusEl.style.display = "block";
-    }
-    function hideStatus() { statusEl.style.display = "none"; }
-
-    // --- Network ---
-    async function readDatagrams(transport) {
-      while (activeTransport === transport) {
-        const reader = transport.datagrams.readable.getReader();
-        try {
-          while (true) {
-            const {value, done} = await reader.read();
-            if (done) { console.log("[DG] reader done"); break; }
-            try { onSnapshot(value); } catch (e) { console.error("Snapshot parse error:", e); }
-          }
-        } catch (e) { console.log("[DG] reader error:", e); }
-        // Release the lock so we can create a new reader
-        try { reader.releaseLock(); } catch (_) {}
-        if (activeTransport !== transport) break;
-        console.log("[DG] reader exited, restarting...");
-        await new Promise(r => setTimeout(r, 100)); // brief pause before retry
-      }
-    }
-
-    let streamWriter = null;
-    let activeTransport = null;
-
-    async function connect(roomName) {
-      if (typeof WebTransport === "undefined") {
-        showStatus("WebTransport not supported in this browser", true);
-        throw new Error("WebTransport not supported");
-      }
-      showStatus("Connecting...");
-      const wtHost = location.hostname;
-      const wtPort = WT_PORT;
-      const wtUrl = `https://${wtHost}:${wtPort}/`;
-      const hashBytes = hexToBytes(certHashHex);
-      console.log("WT connecting to:", wtUrl);
-      console.log("Cert hash hex:", certHashHex, "bytes:", hashBytes.length);
-      const wtOpts = {
-        serverCertificateHashes: [{algorithm: "sha-256", value: hashBytes.buffer}]
       };
-      const transport = new WebTransport(wtUrl, wtOpts);
-      transport.closed.then(info => {
-        console.log("Transport closed:", JSON.stringify(info));
-      }).catch(err => {
-        console.error("Transport closed with error:", err);
-      });
-      await transport.ready;
-      activeTransport = transport;
-      connectTime = performance.now();
-      showStatus("Connected");
-
-      readDatagrams(transport);
-      dgWriter = transport.datagrams.writable.getWriter();
-      startClientTick();
-
-      const stream = await transport.createBidirectionalStream();
-      const writer = stream.writable.getWriter();
-      const reader = stream.readable.getReader();
-      streamWriter = writer;
-
-      if (sessionToken) {
-        await writer.write(new TextEncoder().encode("!reconnect:" + sessionToken + "\n"));
-      } else {
-        await writer.write(new TextEncoder().encode("!room:" + roomName + ":" + myName + "\n"));
-      }
-      // Server defaults new players to Wizard — tell it what was actually picked.
-      await writer.write(new TextEncoder().encode("!class:" + selectedClass + "\n"));
-
-      const decoder = new TextDecoder();
-      let buffer = "";
-      while (true) {
-        const {value, done} = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, {stream: true});
-        const lines = buffer.split("\n"); buffer = lines.pop();
-        for (const line of lines) {
-          if (line.startsWith("!id:")) {
-            const parts = line.slice(4).split(":");
-            myId = parseInt(parts[0], 10);
-            sessionToken = parts[1] || null;
-            nameCache.set(myId, myName);
-          } else if (line.startsWith("!pellets:")) {
-            // Bulk pellet load: id:x:y:color;id:x:y:color;...
-            const data = line.slice(9);
-            const entries = data.split(";").filter(s => s.length > 0);
-            for (const e of entries) {
-              const [id, x, y, color] = e.split(":");
-              pellets.set(parseInt(id), {x: parseFloat(x), y: parseFloat(y), color: parseInt(color)});
-            }
-          } else if (line.startsWith("!pellet:spawn:")) {
-            // Batched: !pellet:spawn:id:x:y:c;id:x:y:c;...
-            const entries = line.slice(14).split(";").filter(s => s.length > 0);
-            for (const e of entries) {
-              const [id, x, y, color] = e.split(":");
-              pellets.set(parseInt(id), {x: parseFloat(x), y: parseFloat(y), color: parseInt(color)});
-            }
-          } else if (line.startsWith("!pellet:eat:")) {
-            // Batched: !pellet:eat:id,id,id,...
-            const ids = line.slice(12).split(",");
-            for (const id of ids) pellets.delete(parseInt(id));
-          } else if (line.startsWith("!name:")) {
-            const parts = line.slice(6).split(":");
-            nameCache.set(parseInt(parts[0]), parts.slice(1).join(":"));
-          } else if (line.startsWith("!event:eat:")) {
-            const parts = line.slice(11).split(":");
-            const eater = parts[0], victim = parts[1];
-            const isMe = eater === myName || victim === myName;
-            killFeed.push({text: `${eater} ate ${victim}`, color: isMe ? "#ffff44" : "#fff", time: performance.now()});
-            while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
-          } else if (line.startsWith("!event:leave:")) {
-            const name = line.slice(13);
-            killFeed.push({text: `${name} left`, color: "#888", time: performance.now()});
-            while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
-          } else if (line.startsWith("!pclasses:")) {
-            classCache.clear();
-            for (const e of line.slice(10).split(";")) {
-              if (!e) continue;
-              const [id, c] = e.split(":");
-              classCache.set(parseInt(id), parseInt(c));
-            }
-          } else if (line.startsWith("!nova:")) {
-            const p = line.slice(6).split(":");
-            novaFx.push({x: parseInt(p[1]), y: parseInt(p[2]), time: performance.now()});
-            while (novaFx.length > 12) novaFx.shift();
-          } else if (line === "!event:storm") {
-            killFeed.push({text: "🌀 The storm closes in!", color: "#c78bff", time: performance.now()});
-            while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
-          } else if (line === "!event:storm_reset") {
-            killFeed.push({text: "🌤️ The storm clears — the map reopens", color: "#8ecbff", time: performance.now()});
-            while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
-          } else if (line.startsWith("!event:storm_kill:")) {
-            const name = line.slice(18);
-            const isMe = name === myName;
-            killFeed.push({text: `${name} was lost to the storm`, color: isMe ? "#ffff44" : "#c78bff", time: performance.now()});
-            while (killFeed.length > KILL_FEED_MAX) killFeed.shift();
-          } else if (line.startsWith("!storm:")) {
-            // !storm:cx:cy:r:tcx:tcy:tr:timer — current AND target, so we can ease
-            // locally at the server's rate between these 2Hz updates.
-            const p = line.slice(7).split(":").map(Number);
-            storm = {
-              cx: p[0], cy: p[1], r: p[2],
-              tcx: p[3], tcy: p[4], tr: p[5],
-              timer: p[6]
-            };
-          } else if (line.startsWith("!leaders:")) {
-            const data = line.slice(9);
-            leaderboard = data.split(";").filter(s => s.length > 0).map(e => {
-              const [id, mass] = e.split(":");
-              return {id: parseInt(id), mass: parseInt(mass)};
-            });
-          } else if (line.startsWith("!stats:")) {
-            const p = line.slice(7).split(":");
-            serverStats = {
-              tickUs: parseInt(p[0]), players: parseInt(p[1]),
-              budgetPct: parseInt(p[2]) / 100, memKb: parseInt(p[3]),
-              peakUs: parseInt(p[4]), cells: parseInt(p[5]),
-              ejected: parseInt(p[6]), clients: parseInt(p[7]),
-              bots: parseInt(p[8]) || 0
-            };
-          } else if (line.startsWith("!viruses:")) {
-            const data = line.slice(9);
-            reliableViruses = data.split(";").filter(s => s.length > 0).map(e => {
-              const [x, y] = e.split(":");
-              return {x: parseInt(x), y: parseInt(y)};
-            });
-          } else if (line.startsWith("!dead:")) {
-            // Reliable death notification (backup for when datagrams fail)
-            const deadId = parseInt(line.slice(6), 10);
-            console.log(`[DEATH] Reliable stream: deadId=${deadId} myId=${myId} alive=${alive}`);
-            if (deadId === myId && alive) {
-              console.log(`[DEATH] Setting alive=false via reliable stream`);
-              alive = false;
-              for (const c of myCells) { wobblePhases.delete(c.cellId); }
-              myCells = [];
-              deathTime = performance.now();
-            }
-          } else if (line.startsWith("!error:")) {
-            sessionToken = null;
-          }
-        }
-      }
+      g.appendChild(b);
     }
+    const c = CLASSES[selectedClass];
+    document.getElementById('classInfo').innerHTML =
+      `<b>${c.name}</b> — ${c.hp} HP · ${c.atk} ATK<br>` +
+      c.kit.map((k, i) => `${['Q','E','R'][i]} ${k[0]} ${k[1]}`).join(' · ');
+  }
+  try {
+    const saved = parseInt(localStorage.getItem('fr_class'), 10);
+    if (saved >= 0 && saved < CLASSES.length) selectedClass = saved;
+  } catch (e) {}
+  renderClasses();
 
-    async function main(roomName) {
-      const gen = ++mainGeneration;
-      const MAX_RETRIES = 10;
-      let retries = 0;
-      while (retries < MAX_RETRIES) {
-        if (gen !== mainGeneration) return;
-        try {
-          await connect(roomName);
-        } catch (e) {
-          if (gen !== mainGeneration) return;
-          const msg = e.message || String(e);
-          console.error("Connection error:", e);
-          if (msg.includes("not supported")) {
-            showStatus("WebTransport not supported — use Chrome or Edge on desktop/Android", true);
-            return;
-          }
-          showStatus(`Connection failed: ${msg}`, true);
-        } finally {
-          if (gen === mainGeneration) {
-            if (clientTickHandle) { clearInterval(clientTickHandle); clientTickHandle = null; }
-            dgWriter = null; streamWriter = null;
-          }
-        }
-        if (gen !== mainGeneration) return;
-        retries++;
-        if (retries < MAX_RETRIES) {
-          const delay = Math.min(1000 * retries, 5000);
-          showStatus(`Reconnecting in ${Math.round(delay/1000)}s... (${retries}/${MAX_RETRIES})`, false);
-          await new Promise(r => setTimeout(r, delay));
-        }
-      }
-      if (gen === mainGeneration) showStatus("Disconnected — could not reach server", true);
-    }
+  document.getElementById('playBtn').onclick = async () => {
+    myName = (document.getElementById('nameInput').value || '').trim() || 'Player';
+    room = (document.getElementById('roomInput').value || '').trim() || 'default';
+    document.getElementById('lobby').style.display = 'none';
+    showStatus('Connecting…');
+    try { await connect(); }
+    catch (e) { showStatus('Connection failed: ' + (e.message || e), true); }
+  };
+  document.getElementById('nameInput').addEventListener('keydown', e => {
+    if (e.key === 'Enter') document.getElementById('playBtn').click();
+  });
+  document.getElementById('respawnBtn').onclick = () => {
+    if (!streamWriter) return;
+    streamWriter.write(new TextEncoder().encode('!respawn\n')).catch(() => {});
+    // Re-send the class: if the dead actor was already reaped, the server rebuilds it
+    // with a default class.
+    streamWriter.write(new TextEncoder().encode(`!class:${selectedClass}\n`)).catch(() => {});
+    document.getElementById('death').style.display = 'none';
+  };
 
-    // --- Lobby ---
-    // No-op before the stream exists — startGame() sends the class right after join.
-    function sendClass() {
-      if (!streamWriter) return;
-      streamWriter.write(new TextEncoder().encode("!class:" + selectedClass + "\n")).catch(() => {});
-    }
+  window.__fr = () => ({ mine, alive, myId, predX, predY, storm, aliveCount, actors: (interpBuffer.at(-1)||{actors:[]}).actors.length, projectiles: projectiles.length, areas: areas.length, scenery: scenery.length, rtt: smoothRtt, feed: killFeed.map(k=>k.text) });
 
-    // Class picker. Persisted so you don't re-pick every match; the server is told
-    // on join and again whenever it changes mid-session.
-    try {
-      const saved = parseInt(localStorage.getItem("agar_class"), 10);
-      if (saved >= 0 && saved < CLASSES.length) selectedClass = saved;
-    } catch (e) {}
-
-    function renderClassPicker() {
-      const picker = document.getElementById("classPicker");
-      picker.innerHTML = "";
-      for (const c of CLASSES) {
-        const b = document.createElement("button");
-        b.textContent = c.emoji;
-        b.title = `${c.name} — ${c.ability}`;
-        if (c.id === selectedClass) b.className = "sel";
-        b.addEventListener("click", () => {
-          selectedClass = c.id;
-          try { localStorage.setItem("agar_class", String(c.id)); } catch (e) {}
-          renderClassPicker();
-          sendClass();
-        });
-        picker.appendChild(b);
-      }
-      const c = CLASSES[selectedClass];
-      document.getElementById("classDesc").innerHTML =
-        `<b>${c.name}</b> · ${c.ability} (${c.cost} mass)<br>${c.desc}`;
-    }
-    renderClassPicker();
-
-    document.getElementById("joinBtn").addEventListener("click", startGame);
-    document.getElementById("nameInput").addEventListener("keydown", e => {
-      if (e.key === "Enter") startGame();
-    });
-    document.getElementById("roomInput").addEventListener("keydown", e => {
-      if (e.key === "Enter") startGame();
-    });
-
-    function startGame() {
-      currentRoom = document.getElementById("roomInput").value.trim() || "default";
-      myName = document.getElementById("nameInput").value.trim() || "Player";
-      document.getElementById("lobby").style.display = "none";
-      resetGameState();
-      main(currentRoom);
-    }
-
-    function resetGameState() {
-      alive = true;
-      peakMass = 0;
-      lastMass = 0;
-      deathTime = 0;
-      myCells = [];
-      predictAccum = 0;
-      selfAbility = null;
-      novaFx.length = 0;
-      classCache.clear();
-      myId = null;
-      selfState = null;
-      inputBuffer.length = 0;
-      inputSeq = 0;
-      lastProcessedTick = 0;
-      lastSnapTick = 0;
-      sessionToken = null;
-      interpBuffer.length = 0;
-      clockOffset = null;
-      smoothRtt = 0;
-      lastSnapTime = 0;
-      cellVisuals.clear();
-      wobblePhases.clear();
-      inputSendTimes.clear();
-      // Clear all remaining session state
-      pellets.clear();
-      nameCache.clear();
-      leaderboard = [];
-      reliableViruses = [];
-      heldEjected = [];
-      killFeed.length = 0;
-      recentInputs.length = 0;
-      serverStats = {tickUs: 0, players: 0, budgetPct: 0, memKb: 0, peakUs: 0, cells: 0, ejected: 0, clients: 0, bots: 0};
-      camX = MAP_W / 2; camY = MAP_H / 2; zoom = 1.0;
-      targetCamX = camX; targetCamY = camY; targetZoom = 1.0;
-      targetDirX = 0; targetDirY = 0;
-      actionFlags = 0; ejectHeld = false;
-      packetCount = 0; lostPackets = 0;
-      smoothInterval = TICK_MS; smoothJitter = 0; interpDelay = 100;
-      connectTime = 0;
-    }
-
-    document.getElementById("playAgainBtn").addEventListener("click", () => {
-      document.getElementById("death").style.display = "none";
-      // Reset local visual/prediction state but keep connection alive
-      alive = true;
-      peakMass = 0;
-      lastMass = 0;
-      deathTime = 0;
-      myCells = [];
-      predictAccum = 0;
-      selfAbility = null;
-      novaFx.length = 0;
-      classCache.clear();
-      selfState = null;
-      inputBuffer.length = 0;
-      inputSeq = 0;
-      interpBuffer.length = 0;
-      cellVisuals.clear();
-      wobblePhases.clear();
-      inputSendTimes.clear();
-      killFeed.length = 0;
-      recentInputs.length = 0;
-      // Tell server to respawn us on the same connection. Re-send the class too: if
-      // the dead player was already evicted from the world, the server rebuilds it with
-      // Player::new() and would otherwise silently drop us back to the default class.
-      if (streamWriter) {
-        streamWriter.write(new TextEncoder().encode("!respawn\n")).catch(() => {});
-        sendClass();
-      }
-    });
-  </script>
+  requestAnimationFrame(frame);
+})();
+</script>
 </body>
 </html>

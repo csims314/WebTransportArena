@@ -215,6 +215,9 @@ pub struct Actor {
     pub max_hp: f32,
     pub alive: bool,
     pub death_tick: u32,
+    /// Class change requested while alive. Switching restores full HP, so it is applied
+    /// on the next respawn rather than handing out a free heal mid-fight.
+    pub pending_class: Option<Class>,
 
     // Input state
     pub move_x: f32,
@@ -259,6 +262,7 @@ impl Actor {
             max_hp,
             alive: true,
             death_tick: 0,
+            pending_class: None,
             move_x: 0.0,
             move_y: 0.0,
             last_input_seq: 0,
@@ -290,6 +294,10 @@ impl Actor {
     }
 
     pub fn respawn(&mut self, x: f32, y: f32) {
+        if let Some(c) = self.pending_class.take() {
+            self.class = c;
+            self.max_hp = c.max_hp();
+        }
         self.x = x;
         self.y = y;
         self.hp = self.max_hp;
@@ -400,6 +408,9 @@ pub struct Sim {
     pub events: Vec<CombatEvent>,
     pub rng: Rng,
     pub scenery_seed: u32,
+    /// Current tick, so `damage()` can stamp a death the moment it happens rather than
+    /// deferring to a sweep (see the duplicate-kill note there).
+    pub tick: u32,
 }
 
 impl Sim {
@@ -411,6 +422,7 @@ impl Sim {
             events: Vec::new(),
             rng: Rng::new(seed),
             scenery_seed: seed,
+            tick: 0,
         }
     }
 
@@ -419,6 +431,7 @@ impl Sim {
     /// about how the zone shrinks.
     pub fn step<F: Fn(f32, f32) -> bool>(&mut self, tick: u32, storm_contains: F, storm_dps: f32) {
         self.events.clear();
+        self.tick = tick;
 
         self.tick_timers();
         self.tick_movement();
@@ -765,6 +778,9 @@ impl Sim {
         }
     }
 
+    /// Safety net only — `damage()` performs the death transition itself so a single
+    /// death can't be reported more than once. This catches HP reaching zero by any
+    /// other route.
     fn tick_deaths(&mut self, tick: u32) {
         for a in self.actors.values_mut() {
             if a.alive && a.hp <= 0.0 {
@@ -781,6 +797,7 @@ impl Sim {
     pub fn damage(&mut self, victim: u64, attacker: u64, amount: f32, crit_chance: f32) {
         let crit = crit_chance > 0.0 && self.rng.next_f32() < crit_chance;
         let amount = if crit { amount * 1.75 } else { amount };
+        let now = self.tick;
         let (x, y, fatal) = {
             let a = match self.actors.get_mut(&victim) {
                 Some(a) => a,
@@ -795,7 +812,18 @@ impl Sim {
             a.hp -= amount;
             a.hurt_flash = 0.2;
             a.since_damage = 0.0;
-            (a.x, a.y, a.hp <= 0.0)
+            // Kill HERE rather than in an end-of-tick sweep. Several sources can land in
+            // one tick (a whirl tick plus a projectile, say); if `alive` stayed true
+            // until the sweep, each would see hp <= 0 and report its own kill, and the
+            // feed would show the same elimination two or three times.
+            let fatal = a.hp <= 0.0;
+            if fatal {
+                a.hp = 0.0;
+                a.alive = false;
+                a.death_tick = now;
+                a.whirl_t = 0.0;
+            }
+            (a.x, a.y, fatal)
         };
         self.events.push(CombatEvent {
             victim,
