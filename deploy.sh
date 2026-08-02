@@ -62,7 +62,11 @@ gcloud compute ssh ${VM} --zone=${ZONE} --project=${PROJECT} --command="
   # the calling shell performs it as the SSH user and fails on a root-owned log.
   sudo rm -f /tmp/wt-server.log /tmp/wt-server.pid
   cd /home/ubuntu/WebTransportArena
-  sudo sh -c 'WT_PORT=443 nohup ./target/release/webtransport-chat > /tmp/wt-server.log 2>&1 & echo \$! > /tmp/wt-server.pid'
+  # WT_CERT_DIR persists the self-signed cert across deploys. Without it the cert is
+  # regenerated on every restart, which invalidates the browser security exception
+  # every single player has already clicked through.
+  sudo mkdir -p /home/ubuntu/wt-cert
+  sudo sh -c 'WT_PORT=443 WT_CERT_DIR=/home/ubuntu/wt-cert nohup ./target/release/webtransport-chat > /tmp/wt-server.log 2>&1 & echo \$! > /tmp/wt-server.pid'
   sleep 3
 
   # Verify it actually came up; the old script reported success unconditionally.
