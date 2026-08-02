@@ -1108,7 +1108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_identity(identity)
         .build();
     let server = Endpoint::server(config)?;
-    println!("WebTransport on :{wt_port} (agar.io, 20 tick/s, map {MAP_W}x{MAP_H})");
+    println!("WebTransport on :{wt_port} (forest-run, 20 tick/s, map {MAP_W}x{MAP_H})");
 
     loop {
         let incoming = server.accept().await;

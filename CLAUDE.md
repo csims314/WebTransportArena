@@ -1,6 +1,15 @@
 # WebTransport Arena
 
-Agar.io clone over WebTransport (HTTP/3 + QUIC). Rust server, vanilla JS client.
+**Forest Run** — a cartoon-forest battle royale over WebTransport (HTTP/3 + QUIC).
+Rust server, vanilla JS client, no build step.
+
+The game is a port of the vendored `forest-run/` onto server-authoritative networking.
+Upstream simulates everything in the browser and elects one PlayroomKit peer as authority
+for bots and the storm; here the server owns the entire simulation.
+
+> **History:** this repo was an agar.io clone until the forest-run port. If you find
+> references to cells, mass, pellets, viruses, ejected mass or splitting anywhere, they
+> are stale — that model is gone.
 
 ## Build & Run
 
@@ -411,30 +420,44 @@ Two deliberate divergences from upstream:
 
 Bots caught outside abandon their AI target and run for the centre (section 13b).
 
-### Classes & abilities
+### Classes & abilities (`src/sim.rs`)
 
-Forest-run's kits are built on HP, damage and crit — none of which exist here. Each
-ability instead **spends a slice of the caster's mass**, which is already the game's core
-tradeoff. Five classes, one ability each, shared 8s cooldown:
+Eight classes, each with a basic attack plus a Q/E/R kit. Stats and kits are forest-run's
+verbatim (see `Class::stats()` and `Class::kit()`).
 
-| id | Class | Ability | Effect | Cost |
-|----|-------|---------|--------|------|
-| 0 | Wizard | Blink | Teleports every cell by the same offset (keeps blob shape) | 9% |
-| 1 | Tank | Bulwark | `invuln_ticks` short-circuits the eat check | 13% |
-| 2 | Glass Cannon | Dash | Speed multiplier into `speed_for_mass` | 16% |
-| 3 | Cryomancer | Frost Nova | Slows every rival within `NOVA_RADIUS` | 10% |
-| 4 | Ranger | Recall | Yanks split cells toward centre of mass | 7% |
+**Abilities are data, not code.** Upstream writes ~60 bespoke `run:()` closures; every one
+is a combination of a few primitives, so they're expressed as `Effect` values:
 
-Cost is charged **proportionally across all cells**, so a split player doesn't lose one
-whole cell. Frost Nova is the only ability that reaches across players, so it's queued
-during the per-player loop and applied after it (borrow checker).
+```
+Projectile { speed, dmg, count, spread, slow }   // fans of shots
+Nova       { radius, dmg, slow }                 // instant radial burst
+Beam       { range, dmg }                        // instant forward line
+Dash       { dist, dmg }                         // blink / lunge / roll
+HealSelf   { frac }        HealArea { radius, per_sec, dur }
+Shield     { dur }         Whirl    { radius, dmg, dur }
+```
 
-Abilities are **not locally predicted** — like split and eject, they resolve on the next
-snapshot. `applyInputStep()` in the client is the hook if that ever changes.
+Adding the remaining 12 classes is a table entry, not a new code path needing separate
+verification. One tested implementation per primitive.
 
-State reaches the client two ways: your own via snapshot entity type 8
-(`ENTITY_SELF_ABILITY`, 6 bytes, always included — a culled cooldown readout would look
-broken), and everyone's class via the `!pclasses:` reliable broadcast.
+`apply_effect()` is the single dispatch point. Anything that reaches *across* players
+(novas, beams, whirl ticks) collects victim ids first and applies afterwards, because the
+enclosing loop already holds a mutable borrow of the caster.
+
+Abilities are **not locally predicted** — the client sends the intent and the server
+resolves it on the next snapshot.
+
+### Combat rules worth knowing
+
+- Melee hits everything inside a forward arc (`MELEE_RANGE`, `MELEE_ARC`); ranged classes
+  spawn projectiles instead.
+- Shields fully absorb a hit, but **not** storm damage (`attacker == u64::MAX`).
+- Crits multiply by 1.75 at the class's crit chance.
+- Health regenerates `REGEN_PER_SEC` after `REGEN_DELAY` seconds without damage.
+- **Death happens inside `damage()`, not in an end-of-tick sweep.** Several sources can
+  land in one tick (a whirl tick plus a projectile); if `alive` stayed true until a sweep,
+  each would see `hp <= 0` and report its own kill, and the feed would show the same
+  elimination two or three times.
 
 ## Gotchas
 
